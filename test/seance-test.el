@@ -10,6 +10,10 @@
   (expand-file-name "../bin/seance-hook"
                     (file-name-directory (or load-file-name buffer-file-name))))
 
+(defconst seance-test-statusline
+  (expand-file-name "../bin/seance-statusline"
+                    (file-name-directory (or load-file-name buffer-file-name))))
+
 (defmacro seance-test-with-terminal (buffer &rest body)
   "Run BODY with BUFFER bound to a fresh terminal buffer tagged \"1\"."
   (declare (indent 1))
@@ -40,6 +44,7 @@
                                           (notification_type . "permission_prompt")))
               'blocked))
   (should (eq (seance--event-status '((hook_event_name . "Stop"))) 'done))
+  (should (eq (seance--event-status '((hook_event_name . "Interrupt"))) 'idle))
   (should (eq (seance--event-status '((hook_event_name . "SessionEnd"))) 'ended))
   (should-not (seance--event-status '((hook_event_name . "Notification")
                                           (notification_type . "idle_prompt"))))
@@ -203,6 +208,64 @@
   (let ((seance--agents (make-hash-table :test #'equal)))
     (should-error (seance--read-agent-buffer "Agent") :type 'user-error)))
 
+(ert-deftest seance-test-report-records-context ()
+  (seance-test-with-terminal terminal
+    (should-not (seance-test-report "1" 'hook_event_name "Info" 'context_tokens 100))
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp")
+    (should (eq (seance-test-report "1" 'hook_event_name "Info"
+                                    'context_tokens 52400 'context_percent 26.2)
+                t))
+    (let ((agent (gethash "1" seance--agents)))
+      (should (= (seance-agent-context-tokens agent) 52400))
+      (should (equal (seance--format-context agent) "52k 26%"))
+      (should (eq (seance-test-status "1") 'working))
+      (seance-test-report "1" 'hook_event_name "Info"
+                          'context_tokens :null 'context_percent :null)
+      (should (equal (seance--format-context agent) ""))
+      (seance-test-report "1" 'hook_event_name "Info" 'context_tokens 812)
+      (should (equal (seance--format-context agent) "812"))
+      (seance-test-report "1" 'hook_event_name "Stop")
+      (should (equal (seance--format-context agent) "812"))
+      (seance-test-report "1" 'hook_event_name "SessionStart")
+      (should (equal (seance--format-context agent) "")))))
+
+(ert-deftest seance-test-interrupt-leaves-agent-idle ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit")
+    (seance-test-report "1" 'hook_event_name "Interrupt")
+    (should (eq (seance-test-status "1") 'idle))))
+
+(ert-deftest seance-test-report-records-model ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "SessionStart")
+    (should (eq (seance-test-report "1" 'hook_event_name "Info" 'model_name "Opus 5.5")
+                t))
+    (let ((agent (gethash "1" seance--agents)))
+      (should (equal (seance-agent-model agent) "Opus 5.5"))
+      ;; Other events, and Claude Code's own model field, leave it alone.
+      (seance-test-report "1" 'hook_event_name "SessionStart" 'model "claude-opus-5-5")
+      (should (equal (seance-agent-model agent) "Opus 5.5"))
+      (seance-test-report "1" 'hook_event_name "Info" 'model_name :null)
+      (should-not (seance-agent-model agent)))))
+
+(ert-deftest seance-test-board-shows-context ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp")
+    (seance-test-report "1" 'hook_event_name "Info" 'model_name "Sonnet 5.5"
+                        'context_tokens 1250000 'context_percent 62.5)
+    (save-window-excursion
+      (seance)
+      (should (string-match-p "working.*seance-test.*Sonnet 5\\.5.*1\\.2M 62%.*/tmp"
+                              (buffer-string))))
+    (kill-buffer seance-buffer-name)))
+
+(ert-deftest seance-test-format-tokens ()
+  (should (equal (seance--format-tokens 0) "0"))
+  (should (equal (seance--format-tokens 999) "999"))
+  (should (equal (seance--format-tokens 52400) "52k"))
+  (should (equal (seance--format-tokens 999400) "999k"))
+  (should (equal (seance--format-tokens 999600) "1.0M")))
+
 (ert-deftest seance-test-format-age ()
   (should (equal (seance--format-age 5) "5s"))
   (should (equal (seance--format-age 125) "2m"))
@@ -250,6 +313,92 @@ Return its exit code and the form it passed to emacsclient."
     (should (equal (alist-get 'message event) message))
     (should (equal (alist-get 'cwd event) "/tmp/project"))
     (should-not (alist-get 'tool_response event))))
+
+(ert-deftest seance-test-hook-passes-context ()
+  (let* ((input "{\"hook_event_name\":\"Info\",\"model_name\":\"Opus\",\"model\":\"x\",\"context_tokens\":5,\"context_percent\":null}")
+         (form (nth 1 (seance-test-run-hook '("SEANCE_ID=1") input)))
+         (event (json-parse-string (nth 2 form) :object-type 'alist :null-object :null)))
+    (should (equal (alist-get 'model_name event) "Opus"))
+    (should-not (assq 'model event))
+    (should (equal (alist-get 'context_tokens event) 5))
+    (should (eq (alist-get 'context_percent event) :null))))
+
+(defun seance-test-run-statusline (env input &rest args)
+  "Run the status line script twice with ENV, stdin INPUT and ARGS.
+Return the output of each run and the forms passed to emacsclient."
+  (let* ((dir (make-temp-file "seance" t))
+         (capture (expand-file-name "eval" dir))
+         (client (expand-file-name "emacsclient" dir))
+         (coding-system-for-read 'utf-8)
+         (coding-system-for-write 'utf-8))
+    (unwind-protect
+        (progn
+          (with-temp-file client
+            (insert "#!/bin/sh\nprintf '%s\\n' \"$2\" >> " (shell-quote-argument capture)
+                    "\necho t\n"))
+          (set-file-modes client #o755)
+          (let ((process-environment
+                 (append (list (concat "SEANCE_EMACSCLIENT=" client)
+                               (concat "XDG_RUNTIME_DIR=" dir))
+                         env process-environment)))
+            (append
+             (cl-loop repeat 2
+                      collect (with-temp-buffer
+                                (insert input)
+                                (apply #'call-process-region (point-min) (point-max)
+                                       seance-test-statusline t t nil args)
+                                (buffer-string)))
+             (list (when (file-exists-p capture)
+                     (with-temp-buffer
+                       (insert-file-contents capture)
+                       (let (forms)
+                         (condition-case nil
+                             (while t (push (read (current-buffer)) forms))
+                           (end-of-file))
+                         (nreverse forms))))))))
+      (delete-directory dir t))))
+
+(defconst seance-test-statusline-input
+  (json-serialize
+   '((session_id . "abc")
+     (model . ((display_name . "Opus")))
+     (context_window . ((context_window_size . 200000)
+                        (used_percentage . 26)
+                        (current_usage . ((input_tokens . 4)
+                                          (output_tokens . 500)
+                                          (cache_creation_input_tokens . 600)
+                                          (cache_read_input_tokens . 51396))))))))
+
+(ert-deftest seance-test-statusline-reports-context-once ()
+  (pcase-let ((`(,first ,second ,forms)
+               (seance-test-run-statusline '("SEANCE_ID=3") seance-test-statusline-input
+                                           "jq -r .model.display_name")))
+    (should (equal first "Opus\n"))
+    (should (equal second "Opus\n"))
+    (should (= (length forms) 1))
+    (should (equal (nth 1 (car forms)) "3"))
+    (let ((event (json-parse-string (nth 2 (car forms)) :object-type 'alist)))
+      (should (equal (alist-get 'hook_event_name event) "Info"))
+      (should (equal (alist-get 'model_name event) "Opus"))
+      (should (equal (alist-get 'context_tokens event) 52000))
+      (should (equal (alist-get 'context_percent event) 26)))))
+
+(ert-deftest seance-test-statusline-unknown-context ()
+  (pcase-let ((`(,_ ,_ ,forms)
+               (seance-test-run-statusline
+                '("SEANCE_ID=3")
+                "{\"session_id\":\"abc\",\"context_window\":{\"used_percentage\":7,\"current_usage\":null}}")))
+    (let ((event (json-parse-string (nth 2 (car forms)) :object-type 'alist
+                                    :null-object :null)))
+      (should (eq (alist-get 'context_tokens event) :null))
+      (should (eq (alist-get 'context_percent event) :null)))))
+
+(ert-deftest seance-test-statusline-outside-seance ()
+  (pcase-let ((`(,first ,_ ,forms)
+               (seance-test-run-statusline '("SEANCE_ID") seance-test-statusline-input
+                                           "echo plain")))
+    (should (equal first "plain\n"))
+    (should-not forms)))
 
 (ert-deftest seance-test-hook-skips-untracked-terminals ()
   (dolist (env '(("SEANCE_ID") ("SEANCE_ID=") ("SEANCE_ID=1;rm")))
@@ -321,17 +470,72 @@ Return its exit code and the form it passed to emacsclient."
       (dolist (agent '("claude" "pi"))
         (kill-buffer (seance-launch agent "/tmp/project")))
       (pcase-let ((`((,_ ,_ ,pi-args ,_) (,_ ,_ ,claude-args ,_)) calls))
-        (should (equal claude-args
+        (should (equal (seq-take claude-args 3)
                        (list "--plugin-dir" (directory-file-name seance--root)
-                             "--verbose")))
+                             "--settings")))
+        (should (equal (car (last claude-args)) "--verbose"))
         (should (equal pi-args
                        (list "-e" (expand-file-name "pi/seance.ts" seance--root))))))))
+
+(defmacro seance-test-with-claude-settings (user &rest body)
+  "Run BODY with `project' bound to a fresh project directory.
+The user's Claude settings hold the JSON string USER, unless it is nil."
+  (declare (indent 1))
+  (let ((root (make-symbol "root")))
+    `(let* ((,root (make-temp-file "seance" t))
+            (process-environment
+             (cons (concat "CLAUDE_CONFIG_DIR=" (expand-file-name "config" ,root))
+                   process-environment)))
+       (unwind-protect
+           (progn
+             (make-directory (expand-file-name "config" ,root))
+             (make-directory (expand-file-name "project/.claude" ,root) t)
+             (when ,user
+               (with-temp-file (expand-file-name "config/settings.json" ,root)
+                 (insert ,user)))
+             (let ((project (expand-file-name "project/" ,root)))
+               ,@body))
+         (delete-directory ,root t)))))
+
+(defun seance-test-statusline-setting (directory)
+  "Return the statusLine `seance--claude-settings' makes for DIRECTORY."
+  (alist-get 'statusLine
+             (json-parse-string (seance--claude-settings directory)
+                                :object-type 'alist :false-object :false)))
+
+(ert-deftest seance-test-claude-settings-without-statusline ()
+  (seance-test-with-claude-settings nil
+    (let ((statusline (seance-test-statusline-setting project)))
+      (should (equal (alist-get 'type statusline) "command"))
+      (should (equal (alist-get 'command statusline)
+                     (shell-quote-argument
+                      (expand-file-name "bin/seance-statusline" seance--root)))))))
+
+(ert-deftest seance-test-claude-settings-wraps-user-statusline ()
+  (seance-test-with-claude-settings
+      "{\"statusLine\":{\"type\":\"command\",\"command\":\"~/bin/line 'a b'\",\"padding\":2,\"hideVimModeIndicator\":false}}"
+    (let ((statusline (seance-test-statusline-setting project)))
+      (should (equal (alist-get 'padding statusline) 2))
+      (should (eq (alist-get 'hideVimModeIndicator statusline) :false))
+      (should (string-suffix-p (concat " " (shell-quote-argument "~/bin/line 'a b'"))
+                               (alist-get 'command statusline))))
+    ;; Project settings win over the user's.
+    (with-temp-file (expand-file-name ".claude/settings.json" project)
+      (insert "{\"statusLine\":{\"type\":\"command\",\"command\":\"project-line\"}}"))
+    (should (string-suffix-p " project-line"
+                             (alist-get 'command (seance-test-statusline-setting project))))))
+
+(ert-deftest seance-test-claude-statusline-can-be-disabled ()
+  (let ((seance-claude-statusline nil))
+    (should (equal (seance--integration-args "claude" "/tmp/")
+                   (list "--plugin-dir" (directory-file-name seance--root))))))
 
 (ert-deftest seance-test-integration-args-skip-other-programs ()
   (should-not (seance--integration-args "aider")))
 
 (ert-deftest seance-test-integration-files-exist ()
   (should (file-exists-p (expand-file-name "hooks/hooks.json" seance--root)))
-  (should (file-executable-p (expand-file-name "bin/seance-hook" seance--root))))
+  (should (file-executable-p (expand-file-name "bin/seance-hook" seance--root)))
+  (should (file-executable-p (expand-file-name "bin/seance-statusline" seance--root))))
 
 ;;; seance-test.el ends here

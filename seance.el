@@ -66,6 +66,16 @@ report to the board without installing anything.  Turn this off if
 you have installed the integrations and do not want them loaded twice."
   :type 'boolean)
 
+(defcustom seance-claude-statusline t
+  "Whether `seance-launch' wraps Claude Code's status line.
+When non-nil, and `seance-load-integrations' is too, Claude Code runs
+bin/seance-statusline as its status line command.  That reports the
+model and how much of the context window is used to the board, then
+runs the status
+line command from your Claude settings, if any, so the status line looks
+the same as before."
+  :type 'boolean)
+
 (defconst seance--root
   (file-name-directory (or load-file-name buffer-file-name default-directory))
   "Directory holding seance.el and its agent integrations.")
@@ -83,7 +93,7 @@ you have installed the integrations and do not want them loaded twice."
   "Face for idle agents.")
 
 (cl-defstruct (seance-agent (:constructor seance-agent-create))
-  id buffer status message cwd changed)
+  id buffer status message cwd changed context-tokens context-percent model)
 
 (defvar seance--agents (make-hash-table :test #'equal)
   "Agents keyed by SEANCE_ID.")
@@ -109,6 +119,7 @@ EVENT is an alist parsed from Claude Code hook input.  The status
     ("Notification" (unless (equal (alist-get 'notification_type event) "idle_prompt")
                       'blocked))
     ("Stop" 'done)
+    ("Interrupt" 'idle)
     ("SessionEnd" 'ended)))
 
 (defun seance-report (id json)
@@ -119,7 +130,33 @@ Called by bin/seance-hook through emacsclient."
          (status (seance--event-status event)))
     (when status
       (seance--update id status event))
-    nil))
+    (seance--update-info id event)))
+
+(defun seance--update-info (id event)
+  "Record the model and context use in EVENT for the agent tagged ID.
+EVENT carries them as model_name, context_tokens and context_percent,
+any of which may be null when unknown.  A SessionStart event without
+the context fields clears the context use.  Returns t when EVENT had
+something to record."
+  (when-let* ((agent (gethash id seance--agents)))
+    (let ((model (assq 'model_name event))
+          (tokens (assq 'context_tokens event))
+          (percent (assq 'context_percent event))
+          (changed nil))
+      (when model
+        (unless (equal (seance-agent-model agent) (cdr model))
+          (setf (seance-agent-model agent) (cdr model)
+                changed t)))
+      (when (or tokens percent
+                (equal (alist-get 'hook_event_name event) "SessionStart"))
+        (unless (and (eql (seance-agent-context-tokens agent) (cdr tokens))
+                     (eql (seance-agent-context-percent agent) (cdr percent)))
+          (setf (seance-agent-context-tokens agent) (cdr tokens)
+                (seance-agent-context-percent agent) (cdr percent)
+                changed t)))
+      (when changed
+        (seance--refresh))
+      (and (or model tokens percent) t))))
 
 (defun seance--buffer-for-id (id)
   "Return the live buffer whose terminal is tagged ID, or nil."
@@ -225,12 +262,28 @@ The value of `ghostel-annotation-function' in tracked buffers."
   (when-let* ((agent (and seance--id (gethash seance--id seance--agents))))
     (seance--status-label (seance-agent-status agent))))
 
+(defun seance--format-tokens (tokens)
+  "Return TOKENS as a short count such as 812, 52k or 1.2M."
+  (cond ((< tokens 1000) (format "%d" tokens))
+        ((< tokens 999500) (format "%dk" (round tokens 1000)))
+        (t (format "%.1fM" (/ tokens 1e6)))))
+
+(defun seance--format-context (agent)
+  "Return AGENT's context use such as \"52k 26%\", or the empty string."
+  (let ((tokens (seance-agent-context-tokens agent))
+        (percent (seance-agent-context-percent agent)))
+    (string-join (delq nil (list (and (numberp tokens) (seance--format-tokens tokens))
+                                 (and (numberp percent) (format "%d%%" (round percent)))))
+                 " ")))
+
 (defun seance--entry (agent)
   "Return the `tabulated-list-entries' entry for AGENT."
   (list (seance-agent-id agent)
         (vector (seance--status-label (seance-agent-status agent))
                 (buffer-name (seance-agent-buffer agent))
                 (seance--agent-title agent)
+                (or (seance-agent-model agent) "")
+                (seance--format-context agent)
                 (abbreviate-file-name (or (seance-agent-cwd agent) ""))
                 (seance--format-age (- (float-time) (seance-agent-changed agent)))
                 (or (seance-agent-message agent) ""))))
@@ -266,6 +319,8 @@ The value of `ghostel-annotation-function' in tracked buffers."
   (setq tabulated-list-format [("Status" 8 nil)
                                ("Buffer" 24 nil)
                                ("Title" 30 nil)
+                               ("Model" 14 nil)
+                               ("Context" 9 nil)
                                ("Directory" 32 nil)
                                ("Since" 6 nil)
                                ("Message" 0 nil)])
@@ -297,15 +352,60 @@ Blocked agents come before agents that have finished."
       (pop-to-buffer (seance-agent-buffer agent))
     (message "No agents need attention")))
 
-(defun seance--integration-args (program)
+(defun seance--read-json-file (file)
+  "Return the JSON object in FILE as an alist, or nil if it can't be read."
+  (when (file-readable-p file)
+    (ignore-errors
+      (with-temp-buffer
+        (insert-file-contents file)
+        (json-parse-buffer :object-type 'alist
+                           :null-object :null :false-object :false)))))
+
+(defun seance--claude-statusline (directory)
+  "Return the statusLine setting Claude Code would use in DIRECTORY.
+Looks in the project's local and shared settings, then the user's, and
+returns the first statusLine found as an alist, or nil."
+  (let ((config (or (getenv "CLAUDE_CONFIG_DIR") "~/.claude")))
+    (seq-some (lambda (file)
+                (let ((statusline (alist-get 'statusLine (seance--read-json-file file))))
+                  (and (consp statusline) statusline)))
+              (list (expand-file-name ".claude/settings.local.json" directory)
+                    (expand-file-name ".claude/settings.json" directory)
+                    (expand-file-name "settings.json" config)))))
+
+(defun seance--claude-settings (directory)
+  "Return the --settings JSON that wraps the status line in DIRECTORY.
+The status line command becomes bin/seance-statusline, given the
+command from the user's own statusLine setting, if any, to run.  The
+setting's other keys, such as padding, are kept."
+  (let* ((statusline (seance--claude-statusline directory))
+         (command (alist-get 'command statusline))
+         (wrapper (shell-quote-argument
+                   (expand-file-name "bin/seance-statusline" seance--root))))
+    (json-serialize
+     `((statusLine
+        . ((type . "command")
+           ,@(seq-remove (lambda (entry) (memq (car entry) '(type command)))
+                         statusline)
+           (command . ,(if (and (stringp command) (not (string-empty-p command)))
+                           (concat wrapper " " (shell-quote-argument command))
+                         wrapper)))))
+     :null-object :null :false-object :false)))
+
+(defun seance--integration-args (program &optional directory)
   "Return arguments that load seance's integration into PROGRAM.
-PROGRAM is matched by its file name: claude or pi.  Returns nil for
-other programs, or when the integration files are missing."
+PROGRAM is matched by its file name: claude or pi.  DIRECTORY is where
+it will run, used to find Claude Code's project settings.  Returns nil
+for other programs, or when the integration files are missing."
   (let ((plugin (expand-file-name ".claude-plugin/plugin.json" seance--root))
         (extension (expand-file-name "pi/seance.ts" seance--root)))
     (pcase (file-name-nondirectory program)
       ("claude" (when (file-exists-p plugin)
-                  (list "--plugin-dir" (directory-file-name seance--root))))
+                  (append (list "--plugin-dir" (directory-file-name seance--root))
+                          (and seance-claude-statusline
+                               (list "--settings"
+                                     (seance--claude-settings
+                                      (or directory default-directory)))))))
       ("pi" (when (file-exists-p extension)
               (list "-e" extension))))))
 
@@ -355,7 +455,7 @@ project, choose a project.  Returns the new buffer."
     (condition-case err
         (ghostel-exec buffer (car command)
                       (append (and seance-load-integrations
-                                   (seance--integration-args (car command)))
+                                   (seance--integration-args (car command) directory))
                               (cdr command)))
       ((error quit)
        (kill-buffer buffer)

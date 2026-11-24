@@ -37,9 +37,38 @@ export default function (pi: ExtensionAPI) {
     );
   }
 
+  type Model = { id: string; name: string };
+
+  // The model and how much of the context window is used.  Pi reports
+  // null tokens when it doesn't know, such as straight after a compaction.
+  function reportInfo(
+    ctx: {
+      model: Model | undefined;
+      getContextUsage(): { tokens: number | null; percent: number | null } | undefined;
+    },
+    model: Model | undefined = ctx.model,
+  ) {
+    const usage = ctx.getContextUsage();
+    report({
+      hook_event_name: "Info",
+      model_name: model?.name || model?.id || null,
+      context_tokens: usage?.tokens ?? null,
+      context_percent: usage?.percent ?? null,
+    });
+  }
+
   pi.on("session_start", (_event, ctx) => {
     running = false;
     report({ hook_event_name: "SessionStart", cwd: ctx.cwd });
+    reportInfo(ctx);
+  });
+
+  pi.on("turn_end", (_event, ctx) => {
+    reportInfo(ctx);
+  });
+
+  pi.on("model_select", (event, ctx) => {
+    reportInfo(ctx, event.model);
   });
 
   pi.on("agent_start", (_event, ctx) => {
@@ -65,6 +94,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", (event, ctx) => {
     running = false;
     report({ hook_event_name: event.aborted ? "Interrupt" : "Stop", cwd: ctx.cwd });
+    reportInfo(ctx);
   });
 
   // Other reasons replace the session, and session_start follows.  Pi

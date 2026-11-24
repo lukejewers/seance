@@ -15,6 +15,7 @@ fi
 
 form=$(jq -r --arg id "$SEANCE_ID" '
   {hook_event_name, notification_type, message, cwd, agent_id}
+    + (with_entries(select(.key | IN("model_name", "context_tokens", "context_percent"))))
   | "(seance-report \($id | tojson) \(tojson | tojson))"
 ') || exit 0
 
