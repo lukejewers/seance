@@ -215,4 +215,73 @@ Return its exit code and the form it passed to emacsclient."
                    (call-process-region (point-min) (point-max) seance-test-hook nil nil nil)))
                0))))
 
+;; Launching agents
+
+(defmacro seance-test-with-fake-ghostel (calls &rest body)
+  "Run BODY with ghostel stubbed out, recording `ghostel-exec' calls in CALLS."
+  (declare (indent 1))
+  `(let ((,calls nil))
+     (cl-letf (((symbol-function 'ghostel-mode) #'ignore)
+               ((symbol-function 'ghostel-exec)
+                (lambda (buffer program &optional args _identity)
+                  (push (list buffer program args
+                              (buffer-local-value 'default-directory buffer))
+                        ,calls))))
+       ,@body)))
+
+(ert-deftest seance-test-launch-runs-agent-in-directory ()
+  (let ((seance-agent-commands '(("claude" "claude" "--verbose")))
+        (seance-load-integrations nil))
+    (seance-test-with-fake-ghostel calls
+      (let ((buffer (seance-launch "claude" "/tmp/project")))
+        (unwind-protect
+            (progn
+              (should (equal (buffer-name buffer) "*claude: project*"))
+              (should (equal calls `((,buffer "claude" ("--verbose") "/tmp/project/")))))
+          (kill-buffer buffer))))))
+
+(ert-deftest seance-test-launch-rejects-unknown-agent ()
+  (let ((seance-agent-commands '(("claude" "claude"))))
+    (seance-test-with-fake-ghostel calls
+      (should-error (seance-launch "nope" "/tmp/") :type 'user-error)
+      (should-not calls))))
+
+(ert-deftest seance-test-launch-kills-buffer-when-spawn-fails ()
+  (let ((seance-agent-commands '(("pi" "pi"))))
+    (seance-test-with-fake-ghostel _calls
+      (cl-letf (((symbol-function 'ghostel-exec)
+                 (lambda (&rest _) (error "No such program"))))
+        (should-error (seance-launch "pi" "/tmp/project"))
+        (should-not (get-buffer "*pi: project*"))))))
+
+(ert-deftest seance-test-launch-directory ()
+  (cl-letf (((symbol-function 'project-current) (lambda (&rest _) '(transient . "/src/here/")))
+            ((symbol-function 'project-prompt-project-dir) (lambda (&rest _) "/src/chosen/")))
+    (should (equal (seance--launch-directory) "/src/here/"))
+    (should (equal (seance--launch-directory t) "/src/chosen/")))
+  (cl-letf (((symbol-function 'project-current) #'ignore)
+            ((symbol-function 'project-prompt-project-dir) (lambda (&rest _) "/src/chosen/")))
+    (should (equal (seance--launch-directory) "/src/chosen/"))))
+
+(ert-deftest seance-test-launch-loads-integrations ()
+  (let ((seance-agent-commands '(("claude" "claude" "--verbose")
+                                 ("pi" "/usr/bin/pi")))
+        (seance-load-integrations t))
+    (seance-test-with-fake-ghostel calls
+      (dolist (agent '("claude" "pi"))
+        (kill-buffer (seance-launch agent "/tmp/project")))
+      (pcase-let ((`((,_ ,_ ,pi-args ,_) (,_ ,_ ,claude-args ,_)) calls))
+        (should (equal claude-args
+                       (list "--plugin-dir" (directory-file-name seance--root)
+                             "--verbose")))
+        (should (equal pi-args
+                       (list "-e" (expand-file-name "pi/seance.ts" seance--root))))))))
+
+(ert-deftest seance-test-integration-args-skip-other-programs ()
+  (should-not (seance--integration-args "aider")))
+
+(ert-deftest seance-test-integration-files-exist ()
+  (should (file-exists-p (expand-file-name "hooks/hooks.json" seance--root)))
+  (should (file-executable-p (expand-file-name "bin/seance-hook" seance--root))))
+
 ;;; seance-test.el ends here

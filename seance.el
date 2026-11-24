@@ -16,12 +16,15 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'project)
 (require 'seq)
 (require 'server)
 (require 'subr-x)
 (require 'tabulated-list)
 
 (defvar ghostel-pre-spawn-hook)
+(declare-function ghostel-mode "ghostel")
+(declare-function ghostel-exec "ghostel" (buffer program &optional args identity))
 
 (defgroup seance nil
   "Status board for AI agents running in ghostel."
@@ -44,6 +47,26 @@ It is only called when the agent's buffer is not in the selected window."
 (defcustom seance-start-server t
   "Whether `seance-mode' starts the Emacs server for emacsclient."
   :type 'boolean)
+
+(defcustom seance-agent-commands '(("claude" "claude")
+                                   ("pi" "pi"))
+  "Agents `seance-launch' can start.
+Each element is (NAME PROGRAM ARGS...).  PROGRAM is looked up in
+`exec-path' and run directly, without a shell."
+  :type '(alist :key-type (string :tag "Name")
+                :value-type (repeat :tag "Program and arguments" string)))
+
+(defcustom seance-load-integrations t
+  "Whether `seance-launch' loads seance's agent integrations itself.
+When non-nil, Claude Code gets this checkout as a plugin with
+--plugin-dir and Pi gets pi/seance.ts with -e, so launched agents
+report to the board without installing anything.  Turn this off if
+you have installed the integrations and do not want them loaded twice."
+  :type 'boolean)
+
+(defconst seance--root
+  (file-name-directory (or load-file-name buffer-file-name default-directory))
+  "Directory holding seance.el and its agent integrations.")
 
 (defface seance-blocked '((t :inherit error))
   "Face for agents waiting on you.")
@@ -252,6 +275,71 @@ Blocked agents come before agents that have finished."
       (pop-to-buffer (seance-agent-buffer agent))
     (message "No agents need attention")))
 
+(defun seance--integration-args (program)
+  "Return arguments that load seance's integration into PROGRAM.
+PROGRAM is matched by its file name: claude or pi.  Returns nil for
+other programs, or when the integration files are missing."
+  (let ((plugin (expand-file-name ".claude-plugin/plugin.json" seance--root))
+        (extension (expand-file-name "pi/seance.ts" seance--root)))
+    (pcase (file-name-nondirectory program)
+      ("claude" (when (file-exists-p plugin)
+                  (list "--plugin-dir" (directory-file-name seance--root))))
+      ("pi" (when (file-exists-p extension)
+              (list "-e" extension))))))
+
+(defvar seance--agent-history nil
+  "Minibuffer history of agent names for `seance-launch'.")
+
+(defun seance--read-agent ()
+  "Read the name of an agent in `seance-agent-commands'."
+  (let ((default (or (car seance--agent-history)
+                     (caar seance-agent-commands))))
+    (completing-read (format-prompt "Agent" default)
+                     seance-agent-commands nil t nil
+                     'seance--agent-history default)))
+
+(defun seance--launch-directory (&optional choose)
+  "Return the directory to launch an agent in.
+That is the current project's root, unless CHOOSE is non-nil or there
+is no current project, in which case ask for a project."
+  (or (and (not choose)
+           (when-let* ((project (project-current)))
+             (project-root project)))
+      (project-prompt-project-dir)))
+
+;;;###autoload
+(defun seance-launch (agent directory)
+  "Start AGENT in a new ghostel terminal in DIRECTORY.
+AGENT is a name in `seance-agent-commands'.  Interactively, DIRECTORY
+is the current project's root; with a prefix argument, or outside a
+project, choose a project.  Returns the new buffer."
+  (interactive (list (seance--read-agent)
+                     (seance--launch-directory current-prefix-arg)))
+  (unless (fboundp 'ghostel-exec)
+    (require 'ghostel))
+  (let* ((command (or (cdr (assoc agent seance-agent-commands))
+                      (user-error "Unknown agent: %s" agent)))
+         (directory (file-name-as-directory (expand-file-name directory)))
+         (name (format "*%s: %s*" agent
+                       (file-name-nondirectory (directory-file-name directory))))
+         (buffer (generate-new-buffer name)))
+    (with-current-buffer buffer
+      (setq default-directory directory)
+      ;; Before display, so `display-buffer-alist' rules can match the mode.
+      (ghostel-mode))
+    ;; Display first, so the terminal is sized to its window.
+    (pop-to-buffer buffer (append display-buffer--same-window-action
+                                  '((category . comint))))
+    (condition-case err
+        (ghostel-exec buffer (car command)
+                      (append (and seance-load-integrations
+                                   (seance--integration-args (car command)))
+                              (cdr command)))
+      ((error quit)
+       (kill-buffer buffer)
+       (signal (car err) (cdr err))))
+    buffer))
+
 (defun seance--tag-terminal ()
   "Give the terminal about to spawn in this buffer a fresh SEANCE_ID."
   (when seance--id
@@ -275,6 +363,7 @@ Blocked agents come before agents that have finished."
     (seance--refresh)))
 
 (defvar-keymap seance-command-map
+  "a" #'seance-launch
   "b" #'seance
   "n" #'seance-next)
 
