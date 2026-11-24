@@ -1,0 +1,301 @@
+;;; seance.el --- Status board for AI agents running in ghostel -*- lexical-binding: t; -*-
+
+;; Author: Luke Jewers
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "29.1"))
+;; Keywords: tools, processes
+
+;;; Commentary:
+
+;; Tracks Claude Code sessions running in ghostel buffers.  Each ghostel
+;; terminal gets a SEANCE_ID environment variable when it spawns.
+;; Claude Code hooks run bin/seance-hook, which reports lifecycle
+;; events back to Emacs with emacsclient.  Agents show up in a board
+;; buffer, a mode-line lighter and notifications.  See README.md.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'seq)
+(require 'server)
+(require 'subr-x)
+(require 'tabulated-list)
+
+(defvar ghostel-pre-spawn-hook)
+
+(defgroup seance nil
+  "Status board for AI agents running in ghostel."
+  :group 'tools
+  :prefix "seance-")
+
+(defcustom seance-notify-statuses '(blocked done)
+  "Statuses that call `seance-notify-function' when an agent enters them."
+  :type '(set (const blocked) (const done) (const working) (const idle)))
+
+(defcustom seance-notify-function #'seance-notify-message
+  "Function called with an `seance-agent' that needs attention.
+It is only called when the agent's buffer is not in the selected window."
+  :type 'function)
+
+(defcustom seance-buffer-name "*seance*"
+  "Name of the board buffer."
+  :type 'string)
+
+(defcustom seance-start-server t
+  "Whether `seance-mode' starts the Emacs server for emacsclient."
+  :type 'boolean)
+
+(defface seance-blocked '((t :inherit error))
+  "Face for agents waiting on you.")
+
+(defface seance-done '((t :inherit success))
+  "Face for agents that finished while you were elsewhere.")
+
+(defface seance-working '((t :inherit warning))
+  "Face for agents that are working.")
+
+(defface seance-idle '((t :inherit shadow))
+  "Face for idle agents.")
+
+(cl-defstruct (seance-agent (:constructor seance-agent-create))
+  id buffer status message cwd changed)
+
+(defvar seance--agents (make-hash-table :test #'equal)
+  "Agents keyed by SEANCE_ID.")
+
+(defvar seance--next-id 0
+  "Last SEANCE_ID handed to a terminal.")
+
+(defvar-local seance--id nil
+  "SEANCE_ID of the terminal in this buffer.")
+(put 'seance--id 'permanent-local t)
+
+(defconst seance--status-order '(blocked done working idle)
+  "Statuses from most to least in need of attention.")
+
+(defun seance--event-status (event)
+  "Return the status implied by hook EVENT, or nil to ignore it.
+EVENT is an alist parsed from Claude Code hook input.  The status
+`ended' means the session is over."
+  (pcase (alist-get 'hook_event_name event)
+    ("SessionStart" 'idle)
+    ("UserPromptSubmit" 'working)
+    ("PostToolUse" (unless (alist-get 'agent_id event) 'working))
+    ("Notification" (unless (equal (alist-get 'notification_type event) "idle_prompt")
+                      'blocked))
+    ("Stop" 'done)
+    ("SessionEnd" 'ended)))
+
+(defun seance-report (id json)
+  "Record the Claude Code hook event JSON for the terminal tagged ID.
+Called by bin/seance-hook through emacsclient."
+  (let* ((event (json-parse-string json :object-type 'alist
+                                   :null-object nil :false-object nil))
+         (status (seance--event-status event)))
+    (when status
+      (seance--update id status event))
+    nil))
+
+(defun seance--buffer-for-id (id)
+  "Return the live buffer whose terminal is tagged ID, or nil."
+  (seq-find (lambda (buffer) (equal (buffer-local-value 'seance--id buffer) id))
+            (buffer-list)))
+
+(defun seance--watching-p (buffer)
+  "Return non-nil if BUFFER is shown in the selected window."
+  (eq buffer (window-buffer (selected-window))))
+
+(defun seance--update (id status event)
+  "Set the agent tagged ID to STATUS, using details from hook EVENT."
+  (let ((buffer (seance--buffer-for-id id)))
+    (if (or (eq status 'ended) (not buffer))
+        (remhash id seance--agents)
+      (let* ((agent (or (gethash id seance--agents)
+                        (puthash id (seance-agent-create :id id) seance--agents)))
+             (watching (seance--watching-p buffer))
+             (status (if (and (eq status 'done) watching) 'idle status))
+             (changed (not (eq status (seance-agent-status agent)))))
+        (setf (seance-agent-buffer agent) buffer
+              (seance-agent-status agent) status
+              (seance-agent-cwd agent) (alist-get 'cwd event)
+              (seance-agent-message agent)
+              (and (eq status 'blocked) (alist-get 'message event)))
+        (when changed
+          (setf (seance-agent-changed agent) (float-time))
+          (when (and (memq status seance-notify-statuses) (not watching))
+            (funcall seance-notify-function agent))))))
+  (seance--refresh))
+
+(defun seance--status-face (status)
+  "Return the face for STATUS."
+  (intern (format "seance-%s" status)))
+
+(defun seance--status-label (status)
+  "Return STATUS as a propertized string."
+  (propertize (symbol-name status) 'face (seance--status-face status)))
+
+(defun seance-notify-message (agent)
+  "Echo that AGENT needs attention."
+  (message "%s: %s%s"
+           (buffer-name (seance-agent-buffer agent))
+           (seance--status-label (seance-agent-status agent))
+           (if-let* ((text (seance-agent-message agent)))
+               (concat " - " text)
+             "")))
+
+(defun seance--agent< (a b)
+  "Return non-nil if agent A needs attention before agent B."
+  (let ((rank-a (seq-position seance--status-order (seance-agent-status a)))
+        (rank-b (seq-position seance--status-order (seance-agent-status b))))
+    (if (= rank-a rank-b)
+        (< (seance-agent-changed a) (seance-agent-changed b))
+      (< rank-a rank-b))))
+
+(defun seance--sorted-agents ()
+  "Return agents with live buffers, most in need of attention first."
+  (sort (seq-filter (lambda (agent) (buffer-live-p (seance-agent-buffer agent)))
+                    (hash-table-values seance--agents))
+        #'seance--agent<))
+
+(defun seance--count (status)
+  "Return how many agents have STATUS."
+  (seq-count (lambda (agent) (eq (seance-agent-status agent) status))
+             (seance--sorted-agents)))
+
+(defun seance--mode-line ()
+  "Return the mode-line lighter for `seance-mode'."
+  (let ((parts (seq-keep (lambda (status)
+                           (let ((count (seance--count status)))
+                             (when (> count 0)
+                               (propertize (format "%d %s" count status)
+                                           'face (seance--status-face status)))))
+                         '(blocked done))))
+    (if parts
+        (concat " [" (string-join parts ", ") "]")
+      "")))
+
+(defun seance--format-age (seconds)
+  "Return SECONDS as a short age such as 42s, 5m, 3h or 2d."
+  (let ((seconds (max 0 (floor seconds))))
+    (cond ((< seconds 60) (format "%ds" seconds))
+          ((< seconds 3600) (format "%dm" (/ seconds 60)))
+          ((< seconds 86400) (format "%dh" (/ seconds 3600)))
+          (t (format "%dd" (/ seconds 86400))))))
+
+(defun seance--entry (agent)
+  "Return the `tabulated-list-entries' entry for AGENT."
+  (list (seance-agent-id agent)
+        (vector (seance--status-label (seance-agent-status agent))
+                (buffer-name (seance-agent-buffer agent))
+                (abbreviate-file-name (or (seance-agent-cwd agent) ""))
+                (seance--format-age (- (float-time) (seance-agent-changed agent)))
+                (or (seance-agent-message agent) ""))))
+
+(defun seance--populate ()
+  "Fill `tabulated-list-entries' with the current agents."
+  (setq tabulated-list-entries (mapcar #'seance--entry (seance--sorted-agents))))
+
+(defun seance--refresh ()
+  "Redraw the board buffer and mode lines."
+  (when-let* ((board (get-buffer seance-buffer-name)))
+    (with-current-buffer board
+      (when (derived-mode-p 'seance-list-mode)
+        (seance--populate)
+        (tabulated-list-print t))))
+  (force-mode-line-update t))
+
+(defun seance-list-visit ()
+  "Switch to the agent on the current line."
+  (interactive)
+  (let ((agent (gethash (tabulated-list-get-id) seance--agents)))
+    (unless (and agent (buffer-live-p (seance-agent-buffer agent)))
+      (user-error "No agent on this line"))
+    (pop-to-buffer (seance-agent-buffer agent))))
+
+(defvar-keymap seance-list-mode-map
+  :parent tabulated-list-mode-map
+  "RET" #'seance-list-visit
+  "o" #'seance-list-visit)
+
+(define-derived-mode seance-list-mode tabulated-list-mode "Seance"
+  "Major mode for the agent board."
+  (setq tabulated-list-format [("Status" 8 nil)
+                               ("Buffer" 24 nil)
+                               ("Directory" 32 nil)
+                               ("Since" 6 nil)
+                               ("Message" 0 nil)])
+  (setq tabulated-list-padding 1)
+  (add-hook 'tabulated-list-revert-hook #'seance--populate nil t)
+  (tabulated-list-init-header))
+
+;;;###autoload
+(defun seance ()
+  "Show the agent board."
+  (interactive)
+  (let ((board (get-buffer-create seance-buffer-name)))
+    (with-current-buffer board
+      (unless (derived-mode-p 'seance-list-mode)
+        (seance-list-mode))
+      (seance--populate)
+      (tabulated-list-print t))
+    (pop-to-buffer board)))
+
+;;;###autoload
+(defun seance-next ()
+  "Switch to the agent that has waited longest for attention.
+Blocked agents come before agents that have finished."
+  (interactive)
+  (if-let* ((agent (seq-find (lambda (agent)
+                               (and (memq (seance-agent-status agent) '(blocked done))
+                                    (not (eq (seance-agent-buffer agent) (current-buffer)))))
+                             (seance--sorted-agents))))
+      (pop-to-buffer (seance-agent-buffer agent))
+    (message "No agents need attention")))
+
+(defun seance--tag-terminal ()
+  "Give the terminal about to spawn in this buffer a fresh SEANCE_ID."
+  (when seance--id
+    (remhash seance--id seance--agents))
+  (setq seance--id (number-to-string (cl-incf seance--next-id)))
+  (setenv "SEANCE_ID" seance--id))
+
+(defun seance--forget-current-buffer ()
+  "Stop tracking the agent in the buffer being killed."
+  (when seance--id
+    (remhash seance--id seance--agents)
+    (seance--refresh)))
+
+(defun seance--mark-seen (&rest _)
+  "Mark a finished agent idle once its buffer is selected."
+  (when-let* ((id (buffer-local-value 'seance--id (window-buffer (selected-window))))
+              (agent (gethash id seance--agents))
+              ((eq (seance-agent-status agent) 'done)))
+    (setf (seance-agent-status agent) 'idle
+          (seance-agent-changed agent) (float-time))
+    (seance--refresh)))
+
+(defvar-keymap seance-command-map
+  "b" #'seance
+  "n" #'seance-next)
+
+;;;###autoload
+(define-minor-mode seance-mode
+  "Track AI agents running in ghostel buffers.
+Only terminals spawned while this mode is on are tracked."
+  :global t
+  :lighter (:eval (seance--mode-line))
+  (if seance-mode
+      (progn
+        (when (and seance-start-server (not (server-running-p)))
+          (server-start))
+        (add-hook 'ghostel-pre-spawn-hook #'seance--tag-terminal)
+        (add-hook 'kill-buffer-hook #'seance--forget-current-buffer)
+        (add-hook 'window-selection-change-functions #'seance--mark-seen)
+        (add-hook 'window-buffer-change-functions #'seance--mark-seen))
+    (remove-hook 'ghostel-pre-spawn-hook #'seance--tag-terminal)
+    (remove-hook 'kill-buffer-hook #'seance--forget-current-buffer)
+    (remove-hook 'window-selection-change-functions #'seance--mark-seen)
+    (remove-hook 'window-buffer-change-functions #'seance--mark-seen)))
+
+(provide 'seance)
+;;; seance.el ends here

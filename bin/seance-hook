@@ -1,0 +1,22 @@
+#!/bin/sh
+set -u
+
+case "${SEANCE_ID:-}" in
+  '' | *[!0-9]*)
+    cat >/dev/null
+    exit 0
+    ;;
+esac
+
+if ! command -v jq >/dev/null 2>&1; then
+  cat >/dev/null
+  exit 0
+fi
+
+form=$(jq -r --arg id "$SEANCE_ID" '
+  {hook_event_name, notification_type, message, cwd, agent_id}
+  | "(seance-report \($id | tojson) \(tojson | tojson))"
+') || exit 0
+
+timeout 5 "${SEANCE_EMACSCLIENT:-emacsclient}" --eval "$form" >/dev/null 2>&1
+exit 0
