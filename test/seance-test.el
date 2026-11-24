@@ -153,6 +153,56 @@
       (should (eq (current-buffer) terminal)))
     (kill-buffer seance-buffer-name)))
 
+(ert-deftest seance-test-board-shows-terminal-title ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp")
+    (with-current-buffer terminal
+      (setq-local ghostel-title "✳ Fix login bug"))
+    (save-window-excursion
+      (seance)
+      (should (string-match-p "working.*seance-test.*Fix login bug.*/tmp"
+                              (buffer-string)))
+      (should-not (string-match-p "✳" (buffer-string))))
+    (kill-buffer seance-buffer-name)))
+
+(ert-deftest seance-test-board-without-title ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "SessionStart" 'cwd "/tmp")
+    (should (equal (seance--agent-title (gethash "1" seance--agents)) ""))))
+
+(ert-deftest seance-test-annotation-shows-status ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp")
+    (with-current-buffer terminal
+      (should (eq ghostel-annotation-function #'seance--annotation))
+      (should (equal (funcall ghostel-annotation-function) "working")))))
+
+(ert-deftest seance-test-switch-to-agent-reads-agents ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "Stop" 'cwd "/tmp/project")
+    (with-current-buffer terminal
+      (setq-local ghostel-title "✳ Fix login bug"))
+    (let (seen-default seen-annotation)
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt collection &rest args)
+                   (let* ((name (buffer-name terminal))
+                          (metadata (funcall collection "" nil 'metadata)))
+                     (setq seen-default (nth 4 args)
+                           seen-annotation
+                           (funcall (alist-get 'annotation-function (cdr metadata))
+                                    name))
+                     name))))
+        (save-window-excursion
+          (with-temp-buffer
+            (call-interactively #'seance-switch-to-agent)
+            (should (eq (window-buffer) terminal)))))
+      (should (equal seen-default (buffer-name terminal)))
+      (should (string-match-p "done.*Fix login bug.*/tmp/project" seen-annotation)))))
+
+(ert-deftest seance-test-switch-to-agent-without-agents ()
+  (let ((seance--agents (make-hash-table :test #'equal)))
+    (should-error (seance--read-agent-buffer "Agent") :type 'user-error)))
+
 (ert-deftest seance-test-format-age ()
   (should (equal (seance--format-age 5) "5s"))
   (should (equal (seance--format-age 125) "2m"))

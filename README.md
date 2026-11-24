@@ -5,13 +5,18 @@ A small status board for Claude Code sessions running in
 terminal multiplexer: just ghostel, Claude Code hooks and `emacsclient`.
 
 - `M-x seance` lists every agent with its status (blocked, done, working,
-  idle), buffer, directory, how long it has been in that state and, for
-  blocked agents, what it is waiting for. `RET` jumps to the agent.
+  idle), buffer, terminal title (the topic Claude Code sets), directory, how
+  long it has been in that state and, for blocked agents, what it is waiting
+  for. `RET` jumps to the agent.
 - `M-x seance-launch` starts Claude Code or Pi in a new ghostel buffer at
   the current project's root. With a prefix argument, or outside a project,
   it asks you to pick a project first.
 - `M-x seance-next` jumps to the agent that has waited longest: blocked
   ones first, then finished ones.
+- `M-x seance-switch-to-agent` is `C-x b` for agents: it picks an agent
+  buffer with `completing-read`, showing each agent's status, title and
+  directory, most in need of attention first. Ghostel's own buffer pickers
+  (`ghostel-list-buffers`, `ghostel-project`) show the agent's status too.
 - The mode line shows `[2 blocked, 1 done]` when anything needs you.
 - You get a message when an agent blocks or finishes while its buffer is not
   in the selected window. A finished agent goes back to idle once you look at
@@ -58,8 +63,9 @@ Emacs:
   (seance-mode 1))
 ```
 
-`C-c a a` launches an agent, `C-c a b` opens the board, `C-c a n` jumps to
-the next agent. Only terminals spawned after `seance-mode` is on are tracked.
+`C-c a a` launches an agent, `C-c a b` switches to an agent, `C-c a C-b`
+opens the board (like `C-x b` and `C-x C-b`) and `C-c a n` jumps to the
+next agent. Only terminals spawned after `seance-mode` is on are tracked.
 
 Agents started with `seance-launch` need nothing else: Claude Code gets this
 checkout as a plugin (`--plugin-dir`) and Pi gets `pi/seance.ts` (`-e`) for

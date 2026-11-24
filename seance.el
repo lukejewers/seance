@@ -23,6 +23,8 @@
 (require 'tabulated-list)
 
 (defvar ghostel-pre-spawn-hook)
+(defvar ghostel-title)
+(defvar ghostel-annotation-function)
 (declare-function ghostel-mode "ghostel")
 (declare-function ghostel-exec "ghostel" (buffer program &optional args identity))
 
@@ -138,6 +140,8 @@ Called by bin/seance-hook through emacsclient."
              (watching (seance--watching-p buffer))
              (status (if (and (eq status 'done) watching) 'idle status))
              (changed (not (eq status (seance-agent-status agent)))))
+        (with-current-buffer buffer
+          (setq-local ghostel-annotation-function #'seance--annotation))
         (setf (seance-agent-buffer agent) buffer
               (seance-agent-status agent) status
               (seance-agent-cwd agent) (alist-get 'cwd event)
@@ -205,11 +209,28 @@ Called by bin/seance-hook through emacsclient."
           ((< seconds 86400) (format "%dh" (/ seconds 3600)))
           (t (format "%dd" (/ seconds 86400))))))
 
+(defun seance--agent-title (agent)
+  "Return the terminal title of AGENT's buffer, or the empty string.
+Drops the status glyph Claude Code puts before its title, such as the
+spinner or \"✳\"."
+  (let ((title (with-current-buffer (seance-agent-buffer agent)
+                 (and (boundp 'ghostel-title) ghostel-title))))
+    (if (stringp title)
+        (replace-regexp-in-string "\\`[^[:alnum:][:space:]]\\{1,2\\} +" "" title)
+      "")))
+
+(defun seance--annotation ()
+  "Return the current buffer's agent status for ghostel's buffer pickers.
+The value of `ghostel-annotation-function' in tracked buffers."
+  (when-let* ((agent (and seance--id (gethash seance--id seance--agents))))
+    (seance--status-label (seance-agent-status agent))))
+
 (defun seance--entry (agent)
   "Return the `tabulated-list-entries' entry for AGENT."
   (list (seance-agent-id agent)
         (vector (seance--status-label (seance-agent-status agent))
                 (buffer-name (seance-agent-buffer agent))
+                (seance--agent-title agent)
                 (abbreviate-file-name (or (seance-agent-cwd agent) ""))
                 (seance--format-age (- (float-time) (seance-agent-changed agent)))
                 (or (seance-agent-message agent) ""))))
@@ -244,6 +265,7 @@ Called by bin/seance-hook through emacsclient."
   "Major mode for the agent board."
   (setq tabulated-list-format [("Status" 8 nil)
                                ("Buffer" 24 nil)
+                               ("Title" 30 nil)
                                ("Directory" 32 nil)
                                ("Since" 6 nil)
                                ("Message" 0 nil)])
@@ -362,9 +384,56 @@ project, choose a project.  Returns the new buffer."
           (seance-agent-changed agent) (float-time))
     (seance--refresh)))
 
+(defun seance--read-agent-buffer (prompt)
+  "Read the name of an agent buffer with PROMPT and return the buffer.
+Candidates are ordered by need for attention, and annotated with the
+agent's status, terminal title and directory.  The default is the first
+one that is not the current buffer."
+  (let* ((agents (or (seance--sorted-agents) (user-error "No agents")))
+         (table (mapcar (lambda (agent)
+                          (cons (buffer-name (seance-agent-buffer agent)) agent))
+                        agents))
+         (width (apply #'max (mapcar (lambda (entry) (string-width (car entry)))
+                                     table)))
+         (annotate
+          (lambda (name)
+            (when-let* ((agent (cdr (assoc name table))))
+              (concat (make-string (- (1+ width) (string-width name)) ?\s)
+                      (string-pad (seance--status-label (seance-agent-status agent)) 8)
+                      (truncate-string-to-width (seance--agent-title agent) 40
+                                                nil ?\s t)
+                      "  "
+                      (abbreviate-file-name (or (seance-agent-cwd agent) ""))))))
+         (collection
+          (lambda (string pred action)
+            (if (eq action 'metadata)
+                `(metadata (category . buffer)
+                           (annotation-function . ,annotate)
+                           (display-sort-function . identity)
+                           (cycle-sort-function . identity))
+              (complete-with-action action table string pred))))
+         (default (car (or (seq-find (lambda (entry)
+                                       (not (eq (seance-agent-buffer (cdr entry))
+                                                (current-buffer))))
+                                     table)
+                           (car table))))
+         (name (completing-read (format-prompt prompt default)
+                                collection nil t nil nil default)))
+    (seance-agent-buffer (cdr (assoc name table)))))
+
+;;;###autoload
+(defun seance-switch-to-agent (buffer)
+  "Switch to the agent BUFFER.
+Interactively, choose from the tracked agents, the ones most in need of
+attention first."
+  (interactive (list (seance--read-agent-buffer "Agent")))
+  (pop-to-buffer buffer (append display-buffer--same-window-action
+                                '((category . comint)))))
+
 (defvar-keymap seance-command-map
   "a" #'seance-launch
-  "b" #'seance
+  "b" #'seance-switch-to-agent
+  "C-b" #'seance
   "n" #'seance-next)
 
 ;;;###autoload
