@@ -52,8 +52,19 @@
   (should (eq (seance--event-status '((hook_event_name . "StopFailure"))) 'done))
   (should (eq (seance--event-status '((hook_event_name . "Interrupt"))) 'idle))
   (should (eq (seance--event-status '((hook_event_name . "SessionEnd"))) 'ended))
-  (should-not (seance--event-status '((hook_event_name . "Notification")
-                                          (notification_type . "idle_prompt"))))
+  (should (eq (seance--event-status '((hook_event_name . "SessionEnd")
+                                      (reason . "prompt_input_exit")))
+              'ended))
+  (dolist (reason '("clear" "resume"))
+    (should-not (seance--event-status `((hook_event_name . "SessionEnd")
+                                        (reason . ,reason)))))
+  (dolist (type '(nil "permission_prompt" "worker_permission_prompt" "ui_prompt"))
+    (should (eq (seance--event-status `((hook_event_name . "Notification")
+                                        (notification_type . ,type)))
+                'blocked)))
+  (dolist (type '("idle_prompt" "auth_success" "elicitation_response"))
+    (should-not (seance--event-status `((hook_event_name . "Notification")
+                                        (notification_type . ,type)))))
   (should-not (seance--event-status '((hook_event_name . "PostToolUse")
                                           (agent_id . "sub"))))
   (should-not (seance--event-status '((hook_event_name . "PreCompact")))))
@@ -182,6 +193,21 @@
         (should (eq (window-buffer origin) terminal))))
     (kill-buffer seance-buffer-name)))
 
+(ert-deftest seance-test-refresh-tick-keeps-popup-size ()
+  (seance-test-with-terminal _terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit")
+    (let ((seance-refresh-interval nil))
+      (save-window-excursion
+        (delete-other-windows)
+        (seance)
+        (enlarge-window 5)
+        (let ((height (window-height)))
+          (seance--refresh-tick)
+          (should (= (window-height) height))
+          (seance--refresh)
+          (should (< (window-height) height)))))
+    (kill-buffer seance-buffer-name)))
+
 (ert-deftest seance-test-board-shows-blocked-message-as-title ()
   (seance-test-with-terminal terminal
     (seance-test-report "1" 'hook_event_name "Notification"
@@ -264,7 +290,20 @@
     (should (equal (seance--buffer-name "⠂ Fix login bug")
                    "*claude: seance - Fix login bug*"))
     (should (equal (seance--buffer-name "✳ Fix login bug")
-                   (seance--buffer-name "⠐ Fix login bug")))))
+                   (seance--buffer-name "⠐ Fix login bug")))
+    (setq-local seance--base-name "pi: seance")
+    (should (equal (seance--buffer-name "π - seance") "*pi: seance*"))
+    (should (equal (seance--buffer-name "π - Fix login - bug - seance")
+                   "*pi: seance - Fix login - bug*"))))
+
+(ert-deftest seance-test-board-highlights-line ()
+  (seance-test-with-terminal _terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit")
+    (save-window-excursion
+      (seance)
+      (should hl-line-mode)
+      (should (overlay-start hl-line-overlay)))
+    (kill-buffer seance-buffer-name)))
 
 (ert-deftest seance-test-switch-to-agent-without-agents ()
   (let ((seance--agents (make-hash-table :test #'equal)))
@@ -356,6 +395,40 @@
     (with-temp-buffer
       (seance-list-mode)
       (should-not seance--refresh-timer))))
+
+(defun seance-test-dead-pid ()
+  "Return the process ID of a process that has exited."
+  (let ((process (start-process "seance-test" nil "true")))
+    (while (process-live-p process)
+      (accept-process-output process 0.05))
+    (process-id process)))
+
+(ert-deftest seance-test-ignores-agents-the-agent-runs ()
+  (seance-test-with-terminal _terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'pid (emacs-pid))
+    ;; A `claude -p' the agent runs reports under the same SEANCE_ID.
+    (should-not (seance-test-report "1" 'hook_event_name "SessionStart" 'pid 1
+                                    'model_name "Haiku"))
+    (seance-test-report "1" 'hook_event_name "SessionEnd" 'pid 1)
+    (should (eq (seance-test-status "1") 'working))
+    (should-not (seance-agent-model (gethash "1" seance--agents)))
+    (seance-test-report "1" 'hook_event_name "Stop" 'pid (emacs-pid))
+    (should (eq (seance-test-status "1") 'done))))
+
+(ert-deftest seance-test-new-process-takes-over-after-exit ()
+  (seance-test-with-terminal _terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'pid (seance-test-dead-pid))
+    ;; The agent died without a SessionEnd, and a new one started.
+    (seance-test-report "1" 'hook_event_name "SessionStart" 'pid (emacs-pid))
+    (should (eq (seance-test-status "1") 'idle))
+    (should (eql (seance-agent-pid (gethash "1" seance--agents)) (emacs-pid)))))
+
+(ert-deftest seance-test-clear-keeps-agent ()
+  ;; /clear's SessionEnd may reach Emacs after its SessionStart.
+  (seance-test-with-terminal _terminal
+    (seance-test-report "1" 'hook_event_name "SessionStart")
+    (seance-test-report "1" 'hook_event_name "SessionEnd" 'reason "clear")
+    (should (eq (seance-test-status "1") 'idle))))
 
 (ert-deftest seance-test-report-records-model ()
   (seance-test-with-terminal _terminal
@@ -531,6 +604,22 @@ Return the output of each run and the forms passed to emacsclient."
                                            "echo plain")))
     (should (equal first "plain\n"))
     (should-not forms)))
+
+(ert-deftest seance-test-hook-passes-pid-and-reason ()
+  (let* ((input "{\"hook_event_name\":\"SessionEnd\",\"reason\":\"clear\"}")
+         (form (nth 1 (seance-test-run-hook '("SEANCE_ID=1" "CLAUDE_PID=4242") input)))
+         (event (json-parse-string (nth 2 form) :object-type 'alist)))
+    (should (equal (alist-get 'reason event) "clear"))
+    (should (equal (alist-get 'pid event) 4242)))
+  ;; Pi sends its own pid, which wins over an inherited CLAUDE_PID.
+  (let* ((input "{\"hook_event_name\":\"Stop\",\"pid\":7}")
+         (form (nth 1 (seance-test-run-hook '("SEANCE_ID=1" "CLAUDE_PID=4242") input))))
+    (should (equal (alist-get 'pid (json-parse-string (nth 2 form) :object-type 'alist)) 7)))
+  (let* ((form (nth 1 (seance-test-run-hook '("SEANCE_ID=1" "CLAUDE_PID")
+                                            "{\"hook_event_name\":\"Stop\"}"))))
+    (should (eq (alist-get 'pid (json-parse-string (nth 2 form) :object-type 'alist
+                                                   :null-object :null))
+                :null))))
 
 (ert-deftest seance-test-hook-skips-untracked-terminals ()
   (dolist (env '(("SEANCE_ID") ("SEANCE_ID=") ("SEANCE_ID=1;rm")))

@@ -5,7 +5,8 @@ A status board for Claude Code and Pi sessions running in
 hooks and `emacsclient`; there is no server or multiplexer to run.
 
 - `M-x seance` lists each agent with its status (blocked, done, working,
-  idle), buffer, terminal title (the topic Claude Code sets), model, context
+  idle), buffer, topic (the terminal title Claude Code sets, or a Pi
+  session's `/name`), model, context
   used (`52k 26%`), directory and time in its current state. A blocked
   agent shows what it is waiting for in place of its title. The board pops
   up at the bottom of the frame; `RET` visits the agent in the window you
@@ -33,17 +34,17 @@ hooks and `emacsclient`; there is no server or multiplexer to run.
    `pi/seance.ts`) trims the hook's JSON input with `jq` and sends it to
    Emacs with `emacsclient --eval '(seance-report ID JSON)'`.
 
-| Hook event           | Status                                     |
-|----------------------|--------------------------------------------|
-| `SessionStart`       | idle                                       |
-| `UserPromptSubmit`   | working                                    |
-| `PostToolUse`        | working (clears blocked after approval)    |
-| `PostToolUseFailure` | working                                    |
-| `Notification`       | blocked (the 60s `idle_prompt` is ignored) |
-| `Stop`               | done                                       |
-| `StopFailure`        | done (the turn ended on an API error)      |
-| `Interrupt` (Pi)     | idle (you aborted the run)                 |
-| `SessionEnd`         | removed from the board                     |
+| Hook event           | Status                                      |
+|----------------------|---------------------------------------------|
+| `SessionStart`       | idle                                        |
+| `UserPromptSubmit`   | working                                     |
+| `PostToolUse`        | working (clears blocked after approval)     |
+| `PostToolUseFailure` | working                                     |
+| `Notification`       | blocked, when it asks for permission        |
+| `Stop`               | done                                        |
+| `StopFailure`        | done (the turn ended on an API error)       |
+| `Interrupt` (Pi)     | idle (you aborted the run)                  |
+| `SessionEnd`         | removed, unless after `/clear` or `/resume` |
 
 Claude Code runs no hook when you interrupt a turn, so seance also
 watches what you type into an agent's buffer. Esc or C-c sets a blocked or
@@ -52,6 +53,12 @@ since you've answered its prompt. These are guesses; the agent's next hook
 event replaces them. One case stays wrong: if you turn down a permission
 prompt by picking "No" rather than pressing Esc, the agent shows as working
 until you send it a new prompt.
+
+Programs an agent runs inherit its `SEANCE_ID`, so an agent it starts
+itself, such as `claude -p` in a script, reports under the same ID. Each
+report carries the agent's process ID (`CLAUDE_PID` for Claude Code), and
+Emacs ignores reports from another process while the agent's own is still
+running.
 
 Sessions outside a seance-tagged ghostel buffer have no `SEANCE_ID`, so the
 hook exits immediately. It always exits 0 and times out after 5 seconds, so

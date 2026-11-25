@@ -24,15 +24,21 @@ export default function (pi: ExtensionAPI) {
   // One hook at a time, so events reach Emacs in order.
   let queue = Promise.resolve();
 
+  // Pi's process ID tells this agent apart from agents it runs itself,
+  // which inherit the terminal's SEANCE_ID.
+  function input(event: Record<string, unknown>): string {
+    return JSON.stringify({ ...event, pid: process.pid });
+  }
+
   function report(event: Record<string, unknown>) {
     queue = queue.then(
       () =>
         new Promise<void>((resolve) => {
-          const child = spawn(hook, ["pi"], { stdio: ["pipe", "ignore", "ignore"] });
+          const child = spawn(hook, [], { stdio: ["pipe", "ignore", "ignore"] });
           child.on("error", () => resolve());
           child.on("close", () => resolve());
           child.stdin.on("error", () => {});
-          child.stdin.end(JSON.stringify(event));
+          child.stdin.end(input(event));
         }),
     );
   }
@@ -101,8 +107,8 @@ export default function (pi: ExtensionAPI) {
   // exits straight after a quit, so report it before returning.
   pi.on("session_shutdown", (event, ctx) => {
     if (event.reason !== "quit") return;
-    spawnSync(hook, ["pi"], {
-      input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: ctx.cwd }),
+    spawnSync(hook, [], {
+      input: input({ hook_event_name: "SessionEnd", cwd: ctx.cwd }),
       stdio: ["pipe", "ignore", "ignore"],
       timeout: 6000,
     });

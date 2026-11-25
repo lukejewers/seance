@@ -20,6 +20,7 @@
 (require 'seq)
 (require 'server)
 (require 'subr-x)
+(require 'hl-line)
 (require 'tabulated-list)
 
 (defvar ghostel-pre-spawn-hook)
@@ -107,7 +108,7 @@ buffer yourself stops this for that buffer."
   "Face for idle agents.")
 
 (cl-defstruct (seance-agent (:constructor seance-agent-create))
-  id buffer status message cwd changed context-tokens context-percent model)
+  id buffer status message cwd changed context-tokens context-percent model pid)
 
 (defvar seance--agents (make-hash-table :test #'equal)
   "Agents keyed by SEANCE_ID.")
@@ -122,6 +123,13 @@ buffer yourself stops this for that buffer."
 (defconst seance--status-order '(blocked done working idle)
   "Statuses from most to least in need of attention.")
 
+(defconst seance--blocking-notifications
+  '(nil "permission_prompt" "worker_permission_prompt" "ui_prompt")
+  "Notification types that mean the agent is waiting on you.
+Claude Code also notifies for things that need nothing from you, such
+as a finished login or an answered MCP question.  nil is for agents that
+send no type; ui_prompt is Pi's.")
+
 (defun seance--event-status (event)
   "Return the status implied by hook EVENT, or nil to ignore it.
 EVENT is an alist parsed from Claude Code hook input.  The status
@@ -131,11 +139,14 @@ EVENT is an alist parsed from Claude Code hook input.  The status
     ("UserPromptSubmit" 'working)
     ((or "PostToolUse" "PostToolUseFailure")
      (unless (alist-get 'agent_id event) 'working))
-    ("Notification" (unless (equal (alist-get 'notification_type event) "idle_prompt")
-                      'blocked))
+    ("Notification" (and (member (alist-get 'notification_type event)
+                                 seance--blocking-notifications)
+                         'blocked))
     ((or "Stop" "StopFailure") 'done)
     ("Interrupt" 'idle)
-    ("SessionEnd" 'ended)))
+    ;; After /clear or /resume the same process starts a new session.
+    ("SessionEnd" (unless (member (alist-get 'reason event) '("clear" "resume"))
+                    'ended))))
 
 (defun seance-report (id json)
   "Record the Claude Code hook event JSON for the terminal tagged ID.
@@ -143,9 +154,21 @@ Called by bin/seance-hook through emacsclient."
   (let* ((event (json-parse-string json :object-type 'alist
                                    :null-object nil :false-object nil))
          (status (seance--event-status event)))
-    (when status
-      (seance--update id status event))
-    (seance--update-info id event)))
+    (unless (seance--foreign-p id event)
+      (when status
+        (seance--update id status event))
+      (seance--update-info id event))))
+
+(defun seance--foreign-p (id event)
+  "Return non-nil if EVENT is not from the agent tagged ID.
+Programs the agent runs inherit its terminal's SEANCE_ID, so an agent
+it starts, such as `claude -p', reports under the same ID.  EVENT's
+pid tells them apart.  A new process takes over the ID once the
+agent's own process has exited."
+  (when-let* ((pid (alist-get 'pid event))
+              (agent (gethash id seance--agents))
+              (own (seance-agent-pid agent)))
+    (and (/= pid own) (process-attributes own) t)))
 
 (defun seance--update-info (id event)
   "Record the model and context use in EVENT for the agent tagged ID.
@@ -194,7 +217,9 @@ something to record."
         (with-current-buffer buffer
           (setq-local ghostel-annotation-function #'seance--annotation))
         (setf (seance-agent-buffer agent) buffer
-              (seance-agent-cwd agent) (alist-get 'cwd event))
+              (seance-agent-cwd agent) (alist-get 'cwd event)
+              (seance-agent-pid agent) (or (alist-get 'pid event)
+                                           (seance-agent-pid agent)))
         (when (and (seance--set-status agent status (alist-get 'message event))
                    (memq status seance-notify-statuses)
                    (not watching))
@@ -284,11 +309,14 @@ its prompt.  The agent's next hook event overrides either guess."
           (t (format "%dd" (/ seconds 86400))))))
 
 (defun seance--clean-title (title)
-  "Return TITLE without the status glyph agents put before it, or \"\".
-Claude Code starts its title with a spinner or \"✳\"."
-  (if (stringp title)
-      (replace-regexp-in-string "\\`[^[:alnum:][:space:]]\\{1,2\\} +" "" title)
-    ""))
+  "Return the topic in terminal TITLE, or \"\" if it has none.
+Claude Code starts its title with a spinner or \"✳\", which this
+drops.  Pi's title is \"π - NAME - DIR\", or \"π - DIR\" until the
+session has a name, so this returns NAME or \"\"."
+  (cond ((not (stringp title)) "")
+        ((string-match "\\`\\(?:π\\|pi\\) - \\(.+\\)\\'" title)
+         (string-join (butlast (split-string (match-string 1 title) " - ")) " - "))
+        (t (replace-regexp-in-string "\\`[^[:alnum:][:space:]]\\{1,2\\} +" "" title))))
 
 (defun seance--agent-title (agent)
   "Return the terminal title of AGENT's buffer, or the empty string."
@@ -349,13 +377,20 @@ The value of `ghostel-annotation-function' in tracked buffers."
   "Fill `tabulated-list-entries' with the current agents."
   (setq tabulated-list-entries (mapcar #'seance--entry (seance--sorted-agents))))
 
+(defun seance--redraw-board (board)
+  "Refill the rows of BOARD, the board buffer."
+  (with-current-buffer board
+    (when (derived-mode-p 'seance-list-mode)
+      (seance--populate)
+      (tabulated-list-print t)
+      ;; hl-line moves its overlay only after a command, not a redraw.
+      (when hl-line-mode
+        (hl-line-highlight)))))
+
 (defun seance--refresh ()
-  "Redraw the board buffer and mode lines."
+  "Redraw the board, fit its popup to the agents, and update mode lines."
   (when-let* ((board (get-buffer seance-buffer-name)))
-    (with-current-buffer board
-      (when (derived-mode-p 'seance-list-mode)
-        (seance--populate)
-        (tabulated-list-print t)))
+    (seance--redraw-board board)
     (dolist (window (get-buffer-window-list board nil t))
       (when (window-parameter window 'seance-popup)
         (seance--fit-popup window))))
@@ -365,10 +400,12 @@ The value of `ghostel-annotation-function' in tracked buffers."
   "Timer that redraws the board while it is shown.")
 
 (defun seance--refresh-tick ()
-  "Redraw the board if it is shown; stop the timer once it is killed."
+  "Redraw the board if it is shown; stop the timer once it is killed.
+Only agent events add or remove rows, so this leaves the popup's size
+alone, in case you have resized it."
   (let ((board (get-buffer seance-buffer-name)))
     (cond ((not board) (seance--stop-refresh-timer))
-          ((get-buffer-window board t) (seance--refresh)))))
+          ((get-buffer-window board t) (seance--redraw-board board)))))
 
 (defun seance--stop-refresh-timer ()
   "Stop redrawing the board on a timer."
@@ -421,6 +458,7 @@ The value of `ghostel-annotation-function' in tracked buffers."
                                ("Since" 6 nil)
                                ("Title" 0 nil)])
   (setq tabulated-list-padding 1)
+  (hl-line-mode 1)
   (add-hook 'tabulated-list-revert-hook #'seance--populate nil t)
   (tabulated-list-init-header)
   (when (and seance-refresh-interval (not seance--refresh-timer))
@@ -438,9 +476,8 @@ board elsewhere."
   (let ((board (get-buffer-create seance-buffer-name)))
     (with-current-buffer board
       ;; Every time, so the column layout matches this version of the code.
-      (seance-list-mode)
-      (seance--populate)
-      (tabulated-list-print t))
+      (seance-list-mode))
+    (seance--redraw-board board)
     (let* ((windows (window-list nil 'no-minibuf))
            (window (display-buffer board '((display-buffer-reuse-window
                                             display-buffer-at-bottom)
