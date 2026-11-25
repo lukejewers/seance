@@ -27,6 +27,7 @@
 (defvar ghostel-annotation-function)
 (declare-function ghostel-mode "ghostel")
 (declare-function ghostel-exec "ghostel" (buffer program &optional args identity))
+(declare-function ghostel--on-user-input "ghostel")
 
 (defgroup seance nil
   "Status board for AI agents running in ghostel."
@@ -45,6 +46,12 @@ It is only called when the agent's buffer is not in the selected window."
 (defcustom seance-buffer-name "*seance*"
   "Name of the board buffer."
   :type 'string)
+
+(defcustom seance-refresh-interval 10
+  "Seconds between redraws of the board while it is shown.
+The redraw keeps the Since column current between agent events.  Nil
+redraws only when an agent reports something."
+  :type '(choice (const :tag "Only on agent events" nil) number))
 
 (defcustom seance-start-server t
   "Whether `seance-mode' starts the Emacs server for emacsclient."
@@ -122,10 +129,11 @@ EVENT is an alist parsed from Claude Code hook input.  The status
   (pcase (alist-get 'hook_event_name event)
     ("SessionStart" 'idle)
     ("UserPromptSubmit" 'working)
-    ("PostToolUse" (unless (alist-get 'agent_id event) 'working))
+    ((or "PostToolUse" "PostToolUseFailure")
+     (unless (alist-get 'agent_id event) 'working))
     ("Notification" (unless (equal (alist-get 'notification_type event) "idle_prompt")
                       'blocked))
-    ("Stop" 'done)
+    ((or "Stop" "StopFailure") 'done)
     ("Interrupt" 'idle)
     ("SessionEnd" 'ended)))
 
@@ -182,20 +190,42 @@ something to record."
       (let* ((agent (or (gethash id seance--agents)
                         (puthash id (seance-agent-create :id id) seance--agents)))
              (watching (seance--watching-p buffer))
-             (status (if (and (eq status 'done) watching) 'idle status))
-             (changed (not (eq status (seance-agent-status agent)))))
+             (status (if (and (eq status 'done) watching) 'idle status)))
         (with-current-buffer buffer
           (setq-local ghostel-annotation-function #'seance--annotation))
         (setf (seance-agent-buffer agent) buffer
-              (seance-agent-status agent) status
-              (seance-agent-cwd agent) (alist-get 'cwd event)
-              (seance-agent-message agent)
-              (and (eq status 'blocked) (alist-get 'message event)))
-        (when changed
-          (setf (seance-agent-changed agent) (float-time))
-          (when (and (memq status seance-notify-statuses) (not watching))
-            (funcall seance-notify-function agent))))))
+              (seance-agent-cwd agent) (alist-get 'cwd event))
+        (when (and (seance--set-status agent status (alist-get 'message event))
+                   (memq status seance-notify-statuses)
+                   (not watching))
+          (funcall seance-notify-function agent)))))
   (seance--refresh))
+
+(defun seance--set-status (agent status &optional message)
+  "Set AGENT to STATUS, and return non-nil if that changed its status.
+MESSAGE says what a blocked agent is waiting for; other statuses
+have none."
+  (setf (seance-agent-message agent) (and (eq status 'blocked) message))
+  (unless (eq status (seance-agent-status agent))
+    (setf (seance-agent-status agent) status
+          (seance-agent-changed agent) (float-time))
+    t))
+
+(defun seance--note-input (&rest _)
+  "Update the agent in this buffer for the key being sent to it.
+Runs after `ghostel--on-user-input', which ghostel calls for every
+key it sends to the terminal.  Claude Code runs no hook when you
+interrupt a turn, so Esc or C-c sets a blocked or working agent idle,
+and any other key sets a blocked agent working, as you have answered
+its prompt.  The agent's next hook event overrides either guess."
+  (when-let* ((agent (and seance--id (gethash seance--id seance--agents)))
+              (status (seance-agent-status agent))
+              (new (if (or (eq this-command 'ghostel-send-C-c)
+                           (memq last-command-event '(escape 27 3)))
+                       (and (memq status '(blocked working)) 'idle)
+                     (and (eq status 'blocked) 'working)))
+              ((seance--set-status agent new)))
+    (seance--refresh)))
 
 (defun seance--status-face (status)
   "Return the face for STATUS."
@@ -331,6 +361,21 @@ The value of `ghostel-annotation-function' in tracked buffers."
         (seance--fit-popup window))))
   (force-mode-line-update t))
 
+(defvar seance--refresh-timer nil
+  "Timer that redraws the board while it is shown.")
+
+(defun seance--refresh-tick ()
+  "Redraw the board if it is shown; stop the timer once it is killed."
+  (let ((board (get-buffer seance-buffer-name)))
+    (cond ((not board) (seance--stop-refresh-timer))
+          ((get-buffer-window board t) (seance--refresh)))))
+
+(defun seance--stop-refresh-timer ()
+  "Stop redrawing the board on a timer."
+  (when seance--refresh-timer
+    (cancel-timer seance--refresh-timer)
+    (setq seance--refresh-timer nil)))
+
 (defun seance--fit-popup (window)
   "Shrink or grow WINDOW to fit the board, up to half the frame."
   (fit-window-to-buffer window (/ (frame-height (window-frame window)) 2)))
@@ -377,7 +422,11 @@ The value of `ghostel-annotation-function' in tracked buffers."
                                ("Title" 0 nil)])
   (setq tabulated-list-padding 1)
   (add-hook 'tabulated-list-revert-hook #'seance--populate nil t)
-  (tabulated-list-init-header))
+  (tabulated-list-init-header)
+  (when (and seance-refresh-interval (not seance--refresh-timer))
+    (setq seance--refresh-timer
+          (run-with-timer seance-refresh-interval seance-refresh-interval
+                          #'seance--refresh-tick))))
 
 ;;;###autoload
 (defun seance ()
@@ -544,8 +593,7 @@ project, choose a project.  Returns the new buffer."
   (when-let* ((id (buffer-local-value 'seance--id (window-buffer (selected-window))))
               (agent (gethash id seance--agents))
               ((eq (seance-agent-status agent) 'done)))
-    (setf (seance-agent-status agent) 'idle
-          (seance-agent-changed agent) (float-time))
+    (seance--set-status agent 'idle)
     (seance--refresh)))
 
 (defun seance--read-agent-buffer (prompt)
@@ -614,7 +662,10 @@ Only terminals spawned while this mode is on are tracked."
         (add-hook 'ghostel-pre-spawn-hook #'seance--tag-terminal)
         (add-hook 'kill-buffer-hook #'seance--forget-current-buffer)
         (add-hook 'window-selection-change-functions #'seance--mark-seen)
-        (add-hook 'window-buffer-change-functions #'seance--mark-seen))
+        (add-hook 'window-buffer-change-functions #'seance--mark-seen)
+        (advice-add 'ghostel--on-user-input :after #'seance--note-input))
+    (advice-remove 'ghostel--on-user-input #'seance--note-input)
+    (seance--stop-refresh-timer)
     (remove-hook 'ghostel-pre-spawn-hook #'seance--tag-terminal)
     (remove-hook 'kill-buffer-hook #'seance--forget-current-buffer)
     (remove-hook 'window-selection-change-functions #'seance--mark-seen)

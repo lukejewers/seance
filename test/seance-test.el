@@ -47,7 +47,9 @@
   (should (eq (seance--event-status '((hook_event_name . "Notification")
                                           (notification_type . "permission_prompt")))
               'blocked))
+  (should (eq (seance--event-status '((hook_event_name . "PostToolUseFailure"))) 'working))
   (should (eq (seance--event-status '((hook_event_name . "Stop"))) 'done))
+  (should (eq (seance--event-status '((hook_event_name . "StopFailure"))) 'done))
   (should (eq (seance--event-status '((hook_event_name . "Interrupt"))) 'idle))
   (should (eq (seance--event-status '((hook_event_name . "SessionEnd"))) 'ended))
   (should-not (seance--event-status '((hook_event_name . "Notification")
@@ -294,6 +296,66 @@
     (seance-test-report "1" 'hook_event_name "UserPromptSubmit")
     (seance-test-report "1" 'hook_event_name "Interrupt")
     (should (eq (seance-test-status "1") 'idle))))
+
+(defun seance-test-type (buffer key &optional command)
+  "Note KEY, sent by COMMAND, as typed into BUFFER."
+  (with-current-buffer buffer
+    (let ((last-command-event key)
+          (this-command command))
+      (seance--note-input))))
+
+(ert-deftest seance-test-answering-prompt-clears-blocked ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "Notification"
+                        'notification_type "permission_prompt"
+                        'message "Claude needs your permission to use Bash")
+    (seance-test-type terminal ?1)
+    (should (eq (seance-test-status "1") 'working))
+    (should-not (seance-agent-message (gethash "1" seance--agents)))
+    (seance-test-type terminal ?x)
+    (should (eq (seance-test-status "1") 'working))))
+
+(ert-deftest seance-test-interrupt-key-leaves-agent-idle ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit")
+    (seance-test-type terminal 'escape)
+    (should (eq (seance-test-status "1") 'idle))
+    (seance-test-report "1" 'hook_event_name "Notification"
+                        'notification_type "permission_prompt")
+    (seance-test-type terminal ?\C-c 'ghostel-send-C-c)
+    (should (eq (seance-test-status "1") 'idle))))
+
+(ert-deftest seance-test-input-leaves-done-alone ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "Stop")
+    (seance-test-type terminal 'escape)
+    (should (eq (seance-test-status "1") 'done))))
+
+(ert-deftest seance-test-board-refresh-timer ()
+  (let ((seance--refresh-timer nil)
+        (seance-buffer-name "*seance-timer-test*"))
+    (unwind-protect
+        (progn
+          (with-current-buffer (get-buffer-create seance-buffer-name)
+            (seance-list-mode))
+          (should (timerp seance--refresh-timer))
+          (let ((timer seance--refresh-timer))
+            (with-current-buffer seance-buffer-name
+              (seance-list-mode))
+            (should (eq seance--refresh-timer timer)))
+          (kill-buffer seance-buffer-name)
+          (seance--refresh-tick)
+          (should-not seance--refresh-timer))
+      (seance--stop-refresh-timer)
+      (when (get-buffer seance-buffer-name)
+        (kill-buffer seance-buffer-name)))))
+
+(ert-deftest seance-test-board-refresh-timer-disabled ()
+  (let ((seance--refresh-timer nil)
+        (seance-refresh-interval nil))
+    (with-temp-buffer
+      (seance-list-mode)
+      (should-not seance--refresh-timer))))
 
 (ert-deftest seance-test-report-records-model ()
   (seance-test-with-terminal _terminal

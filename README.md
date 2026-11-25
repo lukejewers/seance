@@ -33,15 +33,25 @@ hooks and `emacsclient`; there is no server or multiplexer to run.
    `pi/seance.ts`) trims the hook's JSON input with `jq` and sends it to
    Emacs with `emacsclient --eval '(seance-report ID JSON)'`.
 
-| Hook event         | Status                                     |
-|--------------------|--------------------------------------------|
-| `SessionStart`     | idle                                       |
-| `UserPromptSubmit` | working                                    |
-| `PostToolUse`      | working (clears blocked after approval)    |
-| `Notification`     | blocked (the 60s `idle_prompt` is ignored) |
-| `Stop`             | done                                       |
-| `Interrupt` (Pi)   | idle (you aborted the run)                 |
-| `SessionEnd`       | removed from the board                     |
+| Hook event           | Status                                     |
+|----------------------|--------------------------------------------|
+| `SessionStart`       | idle                                       |
+| `UserPromptSubmit`   | working                                    |
+| `PostToolUse`        | working (clears blocked after approval)    |
+| `PostToolUseFailure` | working                                    |
+| `Notification`       | blocked (the 60s `idle_prompt` is ignored) |
+| `Stop`               | done                                       |
+| `StopFailure`        | done (the turn ended on an API error)      |
+| `Interrupt` (Pi)     | idle (you aborted the run)                 |
+| `SessionEnd`         | removed from the board                     |
+
+Claude Code runs no hook when you interrupt a turn, so seance also
+watches what you type into an agent's buffer. Esc or C-c sets a blocked or
+working agent to idle, and any other key sets a blocked agent to working,
+since you've answered its prompt. These are guesses; the agent's next hook
+event replaces them. One case stays wrong: if you turn down a permission
+prompt by picking "No" rather than pressing Esc, the agent shows as working
+until you send it a new prompt.
 
 Sessions outside a seance-tagged ghostel buffer have no `SEANCE_ID`, so the
 hook exits immediately. It always exits 0 and times out after 5 seconds, so
@@ -137,6 +147,9 @@ own status line command (if any) as its argument:
 - `seance-notify-function`: called with a `seance-agent` struct. The default
   echoes a message; `notify-send` or `alert` work too.
 - `seance-notify-statuses`: statuses that notify. Default `(blocked done)`.
+- `seance-refresh-interval`: seconds between redraws of the board while
+  it's shown, which keeps the Since column current. Default 10; nil
+  redraws only when an agent reports something.
 
 ## Development
 

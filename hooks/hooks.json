@@ -30,6 +30,16 @@
         ]
       }
     ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/seance-hook\""
+          }
+        ]
+      }
+    ],
     "Notification": [
       {
         "hooks": [
@@ -41,6 +51,16 @@
       }
     ],
     "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/seance-hook\""
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
       {
         "hooks": [
           {
