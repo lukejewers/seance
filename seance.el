@@ -256,6 +256,10 @@ spinner or \"✳\"."
         (replace-regexp-in-string "\\`[^[:alnum:][:space:]]\\{1,2\\} +" "" title)
       "")))
 
+(defun seance--agent-summary (agent)
+  "Return what AGENT is blocked on, or else its terminal title."
+  (or (seance-agent-message agent) (seance--agent-title agent)))
+
 (defun seance--annotation ()
   "Return the current buffer's agent status for ghostel's buffer pickers.
 The value of `ghostel-annotation-function' in tracked buffers."
@@ -281,12 +285,11 @@ The value of `ghostel-annotation-function' in tracked buffers."
   (list (seance-agent-id agent)
         (vector (seance--status-label (seance-agent-status agent))
                 (buffer-name (seance-agent-buffer agent))
-                (seance--agent-title agent)
                 (or (seance-agent-model agent) "")
                 (seance--format-context agent)
                 (abbreviate-file-name (or (seance-agent-cwd agent) ""))
                 (seance--format-age (- (float-time) (seance-agent-changed agent)))
-                (or (seance-agent-message agent) ""))))
+                (seance--agent-summary agent))))
 
 (defun seance--populate ()
   "Fill `tabulated-list-entries' with the current agents."
@@ -298,47 +301,81 @@ The value of `ghostel-annotation-function' in tracked buffers."
     (with-current-buffer board
       (when (derived-mode-p 'seance-list-mode)
         (seance--populate)
-        (tabulated-list-print t))))
+        (tabulated-list-print t)))
+    (dolist (window (get-buffer-window-list board nil t))
+      (when (window-parameter window 'seance-popup)
+        (seance--fit-popup window))))
   (force-mode-line-update t))
+
+(defun seance--fit-popup (window)
+  "Shrink or grow WINDOW to fit the board, up to half the frame."
+  (fit-window-to-buffer window (/ (frame-height (window-frame window)) 2)))
+
+(defun seance--list-agent ()
+  "Return the live agent on the current line of the board."
+  (let ((agent (gethash (tabulated-list-get-id) seance--agents)))
+    (unless (and agent (buffer-live-p (seance-agent-buffer agent)))
+      (user-error "No agent on this line"))
+    agent))
+
+(defun seance-list-kill ()
+  "Kill the agent on the current line, after confirming."
+  (interactive)
+  (let ((buffer (seance-agent-buffer (seance--list-agent))))
+    (when (yes-or-no-p (format "Kill agent in %s? " (buffer-name buffer)))
+      ;; Already confirmed, so skip the running-process query.
+      (let ((kill-buffer-query-functions nil))
+        (kill-buffer buffer))
+      (seance--refresh))))
 
 (defun seance-list-visit ()
   "Switch to the agent on the current line."
   (interactive)
-  (let ((agent (gethash (tabulated-list-get-id) seance--agents)))
-    (unless (and agent (buffer-live-p (seance-agent-buffer agent)))
-      (user-error "No agent on this line"))
-    (pop-to-buffer (seance-agent-buffer agent))))
+  (let ((agent (seance--list-agent)))
+    (when (window-parameter nil 'seance-popup)
+      (quit-window))
+    (pop-to-buffer (seance-agent-buffer agent) display-buffer--same-window-action)))
 
 (defvar-keymap seance-list-mode-map
   :parent tabulated-list-mode-map
   "RET" #'seance-list-visit
-  "o" #'seance-list-visit)
+  "o" #'seance-list-visit
+  "k" #'seance-list-kill)
 
 (define-derived-mode seance-list-mode tabulated-list-mode "Seance"
   "Major mode for the agent board."
   (setq tabulated-list-format [("Status" 8 nil)
                                ("Buffer" 24 nil)
-                               ("Title" 30 nil)
                                ("Model" 14 nil)
                                ("Context" 9 nil)
                                ("Directory" 32 nil)
                                ("Since" 6 nil)
-                               ("Message" 0 nil)])
+                               ("Title" 0 nil)])
   (setq tabulated-list-padding 1)
   (add-hook 'tabulated-list-revert-hook #'seance--populate nil t)
   (tabulated-list-init-header))
 
 ;;;###autoload
 (defun seance ()
-  "Show the agent board."
+  "Pop up the agent board at the bottom of the frame, like `bs-show'.
+Visiting an agent closes the board and shows the agent in the window
+it was called from.  Customize `display-buffer-alist' to place the
+board elsewhere."
   (interactive)
   (let ((board (get-buffer-create seance-buffer-name)))
     (with-current-buffer board
-      (unless (derived-mode-p 'seance-list-mode)
-        (seance-list-mode))
+      ;; Every time, so the column layout matches this version of the code.
+      (seance-list-mode)
       (seance--populate)
       (tabulated-list-print t))
-    (pop-to-buffer board)))
+    (let* ((windows (window-list nil 'no-minibuf))
+           (window (display-buffer board '((display-buffer-reuse-window
+                                            display-buffer-at-bottom)
+                                           (window-height . seance--fit-popup)))))
+      (when window
+        (unless (memq window windows)
+          (set-window-parameter window 'seance-popup t))
+        (select-window window)))))
 
 ;;;###autoload
 (defun seance-next ()
@@ -500,7 +537,7 @@ one that is not the current buffer."
             (when-let* ((agent (cdr (assoc name table))))
               (concat (make-string (- (1+ width) (string-width name)) ?\s)
                       (string-pad (seance--status-label (seance-agent-status agent)) 8)
-                      (truncate-string-to-width (seance--agent-title agent) 40
+                      (truncate-string-to-width (seance--agent-summary agent) 40
                                                 nil ?\s t)
                       "  "
                       (abbreviate-file-name (or (seance-agent-cwd agent) ""))))))
@@ -533,6 +570,7 @@ attention first."
 (defvar-keymap seance-command-map
   "a" #'seance-launch
   "b" #'seance-switch-to-agent
+  "l" #'seance
   "C-b" #'seance
   "n" #'seance-next)
 

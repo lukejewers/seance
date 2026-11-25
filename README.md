@@ -6,8 +6,10 @@ hooks and `emacsclient`; there is no server or multiplexer to run.
 
 - `M-x seance` lists each agent with its status (blocked, done, working,
   idle), buffer, terminal title (the topic Claude Code sets), model, context
-  used (`52k 26%`), directory, time in its current state and, if blocked,
-  what it is waiting for. `RET` visits the agent.
+  used (`52k 26%`), directory and time in its current state. A blocked
+  agent shows what it is waiting for in place of its title. The board pops
+  up at the bottom of the frame; `RET` visits the agent in the window you
+  came from, `k` kills it and `q` closes the board.
 - `M-x seance-launch` starts Claude Code or Pi in a new ghostel buffer at
   the current project's root. With a prefix argument, or outside a project,
   it asks for a project.
@@ -78,7 +80,8 @@ compaction.
 |-------------|---------------------------|
 | `C-c a a`   | `seance-launch`           |
 | `C-c a b`   | `seance-switch-to-agent`  |
-| `C-c a C-b` | `seance` (the board)      |
+| `C-c a l`   | `seance` (the board)      |
+| `C-c a C-b` | `seance` (alias)          |
 | `C-c a n`   | `seance-next`             |
 
 Only terminals spawned after `seance-mode` is enabled are tracked.

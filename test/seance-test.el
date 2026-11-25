@@ -162,6 +162,52 @@
       (should (eq (current-buffer) terminal)))
     (kill-buffer seance-buffer-name)))
 
+(ert-deftest seance-test-board-pops-up-at-bottom ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp")
+    (save-window-excursion
+      (delete-other-windows)
+      (let ((origin (selected-window)))
+        (seance)
+        (should (eq (current-buffer) (get-buffer seance-buffer-name)))
+        (should (window-parameter nil 'seance-popup))
+        (should (< (window-height) (window-height origin)))
+        (should (eq (window-in-direction 'above) origin))
+        (goto-char (point-min))
+        (seance-list-visit)
+        (should (one-window-p))
+        (should (eq (selected-window) origin))
+        (should (eq (window-buffer origin) terminal))))
+    (kill-buffer seance-buffer-name)))
+
+(ert-deftest seance-test-board-shows-blocked-message-as-title ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "Notification"
+                            'notification_type "permission_prompt"
+                            'message "Needs approval" 'cwd "/tmp")
+    (with-current-buffer terminal
+      (setq-local ghostel-title "✳ Fix login bug"))
+    (save-window-excursion
+      (seance)
+      (should (string-match-p "Needs approval" (buffer-string)))
+      (should-not (string-match-p "Fix login bug" (buffer-string))))
+    (kill-buffer seance-buffer-name)))
+
+(ert-deftest seance-test-board-kills-agent ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp")
+    (save-window-excursion
+      (seance)
+      (goto-char (point-min))
+      (cl-letf (((symbol-function 'yes-or-no-p) #'ignore))
+        (seance-list-kill))
+      (should (buffer-live-p terminal))
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) t)))
+        (seance-list-kill))
+      (should-not (buffer-live-p terminal))
+      (should (= (buffer-size) 0)))
+    (kill-buffer seance-buffer-name)))
+
 (ert-deftest seance-test-board-shows-terminal-title ()
   (seance-test-with-terminal terminal
     (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp")
@@ -169,7 +215,7 @@
       (setq-local ghostel-title "✳ Fix login bug"))
     (save-window-excursion
       (seance)
-      (should (string-match-p "working.*seance-test.*Fix login bug.*/tmp"
+      (should (string-match-p "working.*seance-test.*/tmp.*Fix login bug"
                               (buffer-string)))
       (should-not (string-match-p "✳" (buffer-string))))
     (kill-buffer seance-buffer-name)))
