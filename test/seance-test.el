@@ -254,6 +254,16 @@
       (should (equal seen-default (buffer-name terminal)))
       (should (string-match-p "done.*Fix login bug.*/tmp/project" seen-annotation)))))
 
+(ert-deftest seance-test-buffer-name-follows-title ()
+  (with-temp-buffer
+    (setq-local seance--base-name "claude: seance")
+    (should (equal (seance--buffer-name nil) "*claude: seance*"))
+    (should (equal (seance--buffer-name "✳ Claude Code") "*claude: seance*"))
+    (should (equal (seance--buffer-name "⠂ Fix login bug")
+                   "*claude: seance - Fix login bug*"))
+    (should (equal (seance--buffer-name "✳ Fix login bug")
+                   (seance--buffer-name "⠐ Fix login bug")))))
+
 (ert-deftest seance-test-switch-to-agent-without-agents ()
   (let ((seance--agents (make-hash-table :test #'equal)))
     (should-error (seance--read-agent-buffer "Agent") :type 'user-error)))

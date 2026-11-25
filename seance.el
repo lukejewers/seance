@@ -76,6 +76,13 @@ line command from your Claude settings, if any, so the status line looks
 the same as before."
   :type 'boolean)
 
+(defcustom seance-rename-buffers t
+  "Whether `seance-launch' names agent buffers after their terminal title.
+When non-nil, a buffer starts as \"*claude: project*\" and is renamed to
+\"*claude: project - TOPIC*\" as the agent sets its title.  Renaming the
+buffer yourself stops this for that buffer."
+  :type 'boolean)
+
 (defconst seance--root
   (file-name-directory (or load-file-name buffer-file-name default-directory))
   "Directory holding seance.el and its agent integrations.")
@@ -246,15 +253,32 @@ something to record."
           ((< seconds 86400) (format "%dh" (/ seconds 3600)))
           (t (format "%dd" (/ seconds 86400))))))
 
+(defun seance--clean-title (title)
+  "Return TITLE without the status glyph agents put before it, or \"\".
+Claude Code starts its title with a spinner or \"✳\"."
+  (if (stringp title)
+      (replace-regexp-in-string "\\`[^[:alnum:][:space:]]\\{1,2\\} +" "" title)
+    ""))
+
 (defun seance--agent-title (agent)
-  "Return the terminal title of AGENT's buffer, or the empty string.
-Drops the status glyph Claude Code puts before its title, such as the
-spinner or \"✳\"."
-  (let ((title (with-current-buffer (seance-agent-buffer agent)
-                 (and (boundp 'ghostel-title) ghostel-title))))
-    (if (stringp title)
-        (replace-regexp-in-string "\\`[^[:alnum:][:space:]]\\{1,2\\} +" "" title)
-      "")))
+  "Return the terminal title of AGENT's buffer, or the empty string."
+  (seance--clean-title (with-current-buffer (seance-agent-buffer agent)
+                         (and (boundp 'ghostel-title) ghostel-title))))
+
+(defvar-local seance--base-name nil
+  "Buffer name, without the asterisks, that `seance-launch' gave this buffer.")
+
+(defconst seance--generic-titles '("Claude Code" "pi")
+  "Terminal titles that say nothing about what the agent is doing.")
+
+(defun seance--buffer-name (title)
+  "Return the agent buffer name for terminal TITLE.
+A `ghostel-buffer-name-function' for buffers made by `seance-launch'."
+  (let ((topic (string-trim (seance--clean-title title))))
+    (if (or (string-empty-p topic) (member topic seance--generic-titles))
+        (format "*%s*" seance--base-name)
+      (format "*%s - %s*" seance--base-name
+              (truncate-string-to-width topic 40 nil nil t)))))
 
 (defun seance--agent-summary (agent)
   "Return what AGENT is blocked on, or else its terminal title."
@@ -479,13 +503,16 @@ project, choose a project.  Returns the new buffer."
   (let* ((command (or (cdr (assoc agent seance-agent-commands))
                       (user-error "Unknown agent: %s" agent)))
          (directory (file-name-as-directory (expand-file-name directory)))
-         (name (format "*%s: %s*" agent
+         (base (format "%s: %s" agent
                        (file-name-nondirectory (directory-file-name directory))))
-         (buffer (generate-new-buffer name)))
+         (buffer (generate-new-buffer (format "*%s*" base))))
     (with-current-buffer buffer
       (setq default-directory directory)
       ;; Before display, so `display-buffer-alist' rules can match the mode.
-      (ghostel-mode))
+      (ghostel-mode)
+      (when seance-rename-buffers
+        (setq-local seance--base-name base
+                    ghostel-buffer-name-function #'seance--buffer-name)))
     ;; Display first, so the terminal is sized to its window.
     (pop-to-buffer buffer (append display-buffer--same-window-action
                                   '((category . comint))))
