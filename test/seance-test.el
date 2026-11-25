@@ -6,6 +6,8 @@
 (require 'seance)
 (require 'map)
 
+(defvar ghostel-annotation-function)
+
 (defconst seance-test-hook
   (expand-file-name "../bin/seance-hook"
                     (file-name-directory (or load-file-name buffer-file-name))))
@@ -17,15 +19,17 @@
 (defmacro seance-test-with-terminal (buffer &rest body)
   "Run BODY with BUFFER bound to a fresh terminal buffer tagged \"1\"."
   (declare (indent 1))
-  `(let ((seance--agents (make-hash-table :test #'equal))
-         (seance-notify-function #'ignore)
-         (,buffer (generate-new-buffer "*seance-test*")))
-     (unwind-protect
-         (progn
-           (with-current-buffer ,buffer
-             (setq seance--id "1"))
-           ,@body)
-       (kill-buffer ,buffer))))
+  (let ((buf (make-symbol "buf")))
+    `(let* ((seance--agents (make-hash-table :test #'equal))
+            (seance-notify-function #'ignore)
+            (,buf (generate-new-buffer "*seance-test*"))
+            (,buffer ,buf))
+       (unwind-protect
+           (progn
+             (with-current-buffer ,buf
+               (setq seance--id "1"))
+             ,@body)
+         (kill-buffer ,buf)))))
 
 (defun seance-test-report (id &rest fields)
   "Report a hook event with FIELDS, a plist of symbol keys, for ID."
@@ -91,8 +95,8 @@
 
 (ert-deftest seance-test-done-while-watching-is-idle ()
   (seance-test-with-terminal terminal
-    (let ((notified nil)
-          (seance-notify-function (lambda (_agent) (setq notified t))))
+    (let* ((notified nil)
+           (seance-notify-function (lambda (_agent) (setq notified t))))
       (save-window-excursion
         (set-window-buffer (selected-window) terminal)
         (seance-test-report "1" 'hook_event_name "Stop"))
@@ -171,7 +175,7 @@
     (kill-buffer seance-buffer-name)))
 
 (ert-deftest seance-test-board-without-title ()
-  (seance-test-with-terminal terminal
+  (seance-test-with-terminal _terminal
     (seance-test-report "1" 'hook_event_name "SessionStart" 'cwd "/tmp")
     (should (equal (seance--agent-title (gethash "1" seance--agents)) ""))))
 
@@ -209,7 +213,7 @@
     (should-error (seance--read-agent-buffer "Agent") :type 'user-error)))
 
 (ert-deftest seance-test-report-records-context ()
-  (seance-test-with-terminal terminal
+  (seance-test-with-terminal _terminal
     (should-not (seance-test-report "1" 'hook_event_name "Info" 'context_tokens 100))
     (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp")
     (should (eq (seance-test-report "1" 'hook_event_name "Info"
@@ -230,13 +234,13 @@
       (should (equal (seance--format-context agent) "")))))
 
 (ert-deftest seance-test-interrupt-leaves-agent-idle ()
-  (seance-test-with-terminal terminal
+  (seance-test-with-terminal _terminal
     (seance-test-report "1" 'hook_event_name "UserPromptSubmit")
     (seance-test-report "1" 'hook_event_name "Interrupt")
     (should (eq (seance-test-status "1") 'idle))))
 
 (ert-deftest seance-test-report-records-model ()
-  (seance-test-with-terminal terminal
+  (seance-test-with-terminal _terminal
     (seance-test-report "1" 'hook_event_name "SessionStart")
     (should (eq (seance-test-report "1" 'hook_event_name "Info" 'model_name "Opus 5.5")
                 t))
@@ -249,7 +253,7 @@
       (should-not (seance-agent-model agent)))))
 
 (ert-deftest seance-test-board-shows-context ()
-  (seance-test-with-terminal terminal
+  (seance-test-with-terminal _terminal
     (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp")
     (seance-test-report "1" 'hook_event_name "Info" 'model_name "Sonnet 5.5"
                         'context_tokens 1250000 'context_percent 62.5)
@@ -419,14 +423,16 @@ Return the output of each run and the forms passed to emacsclient."
 (defmacro seance-test-with-fake-ghostel (calls &rest body)
   "Run BODY with ghostel stubbed out, recording `ghostel-exec' calls in CALLS."
   (declare (indent 1))
-  `(let ((,calls nil))
-     (cl-letf (((symbol-function 'ghostel-mode) #'ignore)
-               ((symbol-function 'ghostel-exec)
-                (lambda (buffer program &optional args _identity)
-                  (push (list buffer program args
-                              (buffer-local-value 'default-directory buffer))
-                        ,calls))))
-       ,@body)))
+  (let ((log (make-symbol "log")))
+    `(let ((,log nil))
+       (cl-letf (((symbol-function 'ghostel-mode) #'ignore)
+                 ((symbol-function 'ghostel-exec)
+                  (lambda (buffer program &optional args _identity)
+                    (push (list buffer program args
+                                (buffer-local-value 'default-directory buffer))
+                          ,log))))
+         (cl-symbol-macrolet ((,calls ,log))
+           ,@body)))))
 
 (ert-deftest seance-test-launch-runs-agent-in-directory ()
   (let ((seance-agent-commands '(("claude" "claude" "--verbose")))
