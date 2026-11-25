@@ -460,9 +460,11 @@ Return the output of each run and the forms passed to emacsclient."
                     "\necho t\n"))
           (set-file-modes client #o755)
           (let ((process-environment
-                 (append (list (concat "SEANCE_EMACSCLIENT=" client)
-                               (concat "XDG_RUNTIME_DIR=" dir))
-                         env process-environment)))
+                 (append env
+                         (list (concat "SEANCE_EMACSCLIENT=" client)
+                               (concat "XDG_RUNTIME_DIR=" dir)
+                               (concat "XDG_CACHE_HOME=" dir))
+                         process-environment)))
             (append
              (cl-loop repeat 2
                       collect (with-temp-buffer
@@ -505,6 +507,14 @@ Return the output of each run and the forms passed to emacsclient."
       (should (equal (alist-get 'context_tokens event) 52000))
       (should (equal (alist-get 'context_percent event) 26)))))
 
+(ert-deftest seance-test-statusline-cache-without-runtime-dir ()
+  ;; With no XDG_RUNTIME_DIR the cache goes in XDG_CACHE_HOME, never a
+  ;; shared directory such as /tmp, and still stops repeat reports.
+  (pcase-let ((`(,_ ,_ ,forms)
+               (seance-test-run-statusline '("SEANCE_ID=3" "XDG_RUNTIME_DIR" "TMPDIR=/nonexistent")
+                                           seance-test-statusline-input)))
+    (should (= (length forms) 1))))
+
 (ert-deftest seance-test-statusline-unknown-context ()
   (pcase-let ((`(,_ ,_ ,forms)
                (seance-test-run-statusline
@@ -527,6 +537,15 @@ Return the output of each run and the forms passed to emacsclient."
     (let ((result (seance-test-run-hook env "{\"hook_event_name\":\"Stop\"}")))
       (should (= (car result) 0))
       (should-not (nth 1 result)))))
+
+(ert-deftest seance-test-hook-prints-nothing ()
+  ;; Claude Code adds the output of some hooks to the conversation.
+  (let ((process-environment (append '("SEANCE_ID=1" "SEANCE_EMACSCLIENT=echo")
+                                     process-environment)))
+    (with-temp-buffer
+      (insert "{\"hook_event_name\":\"SessionStart\"}")
+      (should (= (call-process-region (point-min) (point-max) seance-test-hook t t nil) 0))
+      (should (equal (buffer-string) "")))))
 
 (ert-deftest seance-test-hook-ignores-emacsclient-failure ()
   (let ((process-environment (cons "SEANCE_ID=1" process-environment)))
@@ -659,6 +678,7 @@ The user's Claude settings hold the JSON string USER, unless it is nil."
 
 (ert-deftest seance-test-integration-files-exist ()
   (should (file-exists-p (expand-file-name "hooks/hooks.json" seance--root)))
+  (should (file-executable-p (expand-file-name "bin/seance-send" seance--root)))
   (should (file-executable-p (expand-file-name "bin/seance-hook" seance--root)))
   (should (file-executable-p (expand-file-name "bin/seance-statusline" seance--root))))
 

@@ -1,23 +1,10 @@
 #!/bin/sh
-set -u
-
-case "${SEANCE_ID:-}" in
-  '' | *[!0-9]*)
-    cat >/dev/null
-    exit 0
-    ;;
-esac
-
-if ! command -v jq >/dev/null 2>&1; then
-  cat >/dev/null
-  exit 0
-fi
-
-form=$(jq -r --arg id "$SEANCE_ID" '
+# Claude Code hook, also run by pi/seance.ts, for seance.
+#
+# Passes the fields of the hook input that the board uses to Emacs, and
+# nothing else.  Always exits 0 and prints nothing, as Claude Code adds
+# the output of some hooks to the conversation.  See README.md.
+exec "$(dirname "$0")/seance-send" '
   {hook_event_name, notification_type, message, cwd, agent_id}
-    + (with_entries(select(.key | IN("model_name", "context_tokens", "context_percent"))))
-  | "(seance-report \($id | tojson) \(tojson | tojson))"
-') || exit 0
-
-timeout 5 "${SEANCE_EMACSCLIENT:-emacsclient}" --eval "$form" >/dev/null 2>&1
-exit 0
+    + with_entries(select(.key | IN("model_name", "context_tokens", "context_percent")))
+' >/dev/null
