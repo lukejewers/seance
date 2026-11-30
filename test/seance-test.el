@@ -7,6 +7,7 @@
 (require 'map)
 
 (defvar ghostel-annotation-function)
+(defvar ghostel-buffer-name-function)
 
 (defconst seance-test-hook
   (expand-file-name "../bin/seance-hook"
@@ -208,7 +209,7 @@
           (should (< (window-height) height)))))
     (kill-buffer seance-buffer-name)))
 
-(ert-deftest seance-test-board-shows-blocked-message-as-title ()
+(ert-deftest seance-test-board-shows-title-and-blocked-message ()
   (seance-test-with-terminal terminal
     (seance-test-report "1" 'hook_event_name "Notification"
                             'notification_type "permission_prompt"
@@ -218,7 +219,7 @@
     (save-window-excursion
       (seance)
       (should (string-match-p "Needs approval" (buffer-string)))
-      (should-not (string-match-p "Fix login bug" (buffer-string))))
+      (should (string-match-p "Fix login bug" (buffer-string))))
     (kill-buffer seance-buffer-name)))
 
 (ert-deftest seance-test-board-kills-agent ()
@@ -281,20 +282,6 @@
             (should (eq (window-buffer) terminal)))))
       (should (equal seen-default (buffer-name terminal)))
       (should (string-match-p "done.*Fix login bug.*/tmp/project" seen-annotation)))))
-
-(ert-deftest seance-test-buffer-name-follows-title ()
-  (with-temp-buffer
-    (setq-local seance--base-name "claude: seance")
-    (should (equal (seance--buffer-name nil) "*claude: seance*"))
-    (should (equal (seance--buffer-name "✳ Claude Code") "*claude: seance*"))
-    (should (equal (seance--buffer-name "⠂ Fix login bug")
-                   "*claude: seance - Fix login bug*"))
-    (should (equal (seance--buffer-name "✳ Fix login bug")
-                   (seance--buffer-name "⠐ Fix login bug")))
-    (setq-local seance--base-name "pi: seance")
-    (should (equal (seance--buffer-name "π - seance") "*pi: seance*"))
-    (should (equal (seance--buffer-name "π - Fix login - bug - seance")
-                   "*pi: seance - Fix login - bug*"))))
 
 (ert-deftest seance-test-board-highlights-line ()
   (seance-test-with-terminal _terminal
@@ -670,6 +657,65 @@ Return the output of each run and the forms passed to emacsclient."
               (should (equal (buffer-name buffer) "*claude: project*"))
               (should (equal calls `((,buffer "claude" ("--verbose") "/tmp/project/")))))
           (kill-buffer buffer))))))
+
+(ert-deftest seance-test-launch-names-buffer ()
+  (let ((seance-agent-commands '(("pi" "pi")))
+        (seance-load-integrations nil))
+    (seance-test-with-fake-ghostel _calls
+      (let ((first (seance-launch "pi" "/tmp/project/"))
+            (second (seance-launch "pi" "/tmp/project"))
+            (named (seance-launch "pi" "/tmp/project" " tests "))
+            (blank (seance-launch "pi" "/tmp/project" "")))
+        (unwind-protect
+            (progn
+              (should (equal (buffer-name first) "*pi: project*"))
+              (should (equal (buffer-name second) "*pi: project*<2>"))
+              (should (equal (buffer-name named) "*pi: project (tests)*"))
+              (should (equal (buffer-name blank) "*pi: project*<3>"))
+              (with-current-buffer first
+                (should-not ghostel-buffer-name-function)))
+          (mapc #'kill-buffer (list first second named blank)))))))
+
+(ert-deftest seance-test-launch-reads-name-with-two-prefixes ()
+  (let ((seance-agent-commands '(("pi" "pi")))
+        (seance-load-integrations nil)
+        chose-project)
+    (seance-test-with-fake-ghostel _calls
+      (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "pi"))
+                ((symbol-function 'read-string) (lambda (&rest _) "tests"))
+                ((symbol-function 'seance--launch-directory)
+                 (lambda (choose) (setq chose-project choose) "/tmp/project")))
+        (let* ((current-prefix-arg '(16))
+               (buffer (call-interactively #'seance-launch)))
+          (unwind-protect
+              (progn
+                (should (equal (buffer-name buffer) "*pi: project (tests)*"))
+                (should-not chose-project))
+            (kill-buffer buffer)))))))
+
+(ert-deftest seance-test-launch-asks-name-when-configured ()
+  (let ((seance-agent-commands '(("pi" "pi")))
+        (seance-load-integrations nil)
+        (answer "tests")
+        asked)
+    (seance-test-with-fake-ghostel _calls
+      (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "pi"))
+                ((symbol-function 'read-string)
+                 (lambda (&rest _) (setq asked t) answer))
+                ((symbol-function 'seance--launch-directory)
+                 (lambda (_choose) "/tmp/project")))
+        (let ((current-prefix-arg nil)
+              (seance-launch-ask-name nil))
+          (kill-buffer (call-interactively #'seance-launch))
+          (should-not asked))
+        (let* ((current-prefix-arg nil)
+               (seance-launch-ask-name t)
+               (buffer (call-interactively #'seance-launch)))
+          (unwind-protect
+              (progn
+                (should asked)
+                (should (equal (buffer-name buffer) "*pi: project (tests)*")))
+            (kill-buffer buffer)))))))
 
 (ert-deftest seance-test-launch-rejects-unknown-agent ()
   (let ((seance-agent-commands '(("claude" "claude"))))

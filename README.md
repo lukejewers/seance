@@ -13,7 +13,10 @@ hooks and `emacsclient`; there is no server or multiplexer to run.
   came from, `k` kills it and `q` closes the board.
 - `M-x seance-launch` starts Claude Code or Pi in a new ghostel buffer at
   the current project's root. With a prefix argument, or outside a project,
-  it asks for a project.
+  it asks for a project. The buffer is named `*claude: PROJECT*` (a second
+  one in the same project gets `<2>`) and keeps that name. With two prefix
+  arguments it asks for a name to tell agents apart, giving
+  `*pi: PROJECT (NAME)*`; `M-x rename-buffer` works at any time too.
 - `M-x seance-next` visits the agent that has waited longest: blocked ones
   first, then finished ones.
 - `M-x seance-switch-to-agent` picks an agent buffer with
@@ -147,6 +150,8 @@ own status line command (if any) as its argument:
   `(NAME PROGRAM ARGS...)`. Defaults to `claude` and `pi`. The program runs
   without a shell, so it must be on `exec-path`. Its buffer closes when the
   agent exits, unless `ghostel-kill-buffer-on-exit` is nil.
+- `seance-launch-ask-name`: whether `seance-launch` always asks for a name
+  to put in the buffer name, as with two prefix arguments. Default nil.
 - `seance-load-integrations`: whether `seance-launch` passes the plugin and
   extension flags. Default t.
 - `seance-claude-statusline`: whether `seance-launch` wraps Claude Code's

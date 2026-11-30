@@ -26,6 +26,7 @@
 (defvar ghostel-pre-spawn-hook)
 (defvar ghostel-title)
 (defvar ghostel-annotation-function)
+(defvar ghostel-buffer-name-function)
 (declare-function ghostel-mode "ghostel")
 (declare-function ghostel-exec "ghostel" (buffer program &optional args identity))
 (declare-function ghostel--on-user-input "ghostel")
@@ -84,11 +85,11 @@ line command from your Claude settings, if any, so the status line looks
 the same as before."
   :type 'boolean)
 
-(defcustom seance-rename-buffers t
-  "Whether `seance-launch' names agent buffers after their terminal title.
-When non-nil, a buffer starts as \"*claude: project*\" and is renamed to
-\"*claude: project - TOPIC*\" as the agent sets its title.  Renaming the
-buffer yourself stops this for that buffer."
+(defcustom seance-launch-ask-name nil
+  "Whether `seance-launch' always asks for a name for the new agent.
+The name goes in the buffer name, as \"*pi: project (NAME)*\", to tell
+agents in the same project apart.  An empty answer leaves it out.  When
+nil, `seance-launch' asks only with two prefix arguments."
   :type 'boolean)
 
 (defconst seance--root
@@ -260,10 +261,17 @@ its prompt.  The agent's next hook event overrides either guess."
   "Return STATUS as a propertized string."
   (propertize (symbol-name status) 'face (seance--status-face status)))
 
+(defconst seance--generic-titles '("Claude Code" "pi")
+  "Terminal titles that say nothing about what the agent is doing.")
+
 (defun seance-notify-message (agent)
   "Echo that AGENT needs attention."
-  (message "%s: %s%s"
+  (message "%s%s: %s%s"
            (buffer-name (seance-agent-buffer agent))
+           (let ((title (seance--agent-title agent)))
+             (if (or (string-empty-p title) (member title seance--generic-titles))
+                 ""
+               (format " (%s)" (truncate-string-to-width title 40 nil nil t))))
            (seance--status-label (seance-agent-status agent))
            (if-let* ((text (seance-agent-message agent)))
                (concat " - " text)
@@ -323,21 +331,6 @@ session has a name, so this returns NAME or \"\"."
   (seance--clean-title (with-current-buffer (seance-agent-buffer agent)
                          (and (boundp 'ghostel-title) ghostel-title))))
 
-(defvar-local seance--base-name nil
-  "Buffer name, without the asterisks, that `seance-launch' gave this buffer.")
-
-(defconst seance--generic-titles '("Claude Code" "pi")
-  "Terminal titles that say nothing about what the agent is doing.")
-
-(defun seance--buffer-name (title)
-  "Return the agent buffer name for terminal TITLE.
-A `ghostel-buffer-name-function' for buffers made by `seance-launch'."
-  (let ((topic (string-trim (seance--clean-title title))))
-    (if (or (string-empty-p topic) (member topic seance--generic-titles))
-        (format "*%s*" seance--base-name)
-      (format "*%s - %s*" seance--base-name
-              (truncate-string-to-width topic 40 nil nil t)))))
-
 (defun seance--agent-summary (agent)
   "Return what AGENT is blocked on, or else its terminal title."
   (or (seance-agent-message agent) (seance--agent-title agent)))
@@ -371,7 +364,8 @@ The value of `ghostel-annotation-function' in tracked buffers."
                 (seance--format-context agent)
                 (abbreviate-file-name (or (seance-agent-cwd agent) ""))
                 (seance--format-age (- (float-time) (seance-agent-changed agent)))
-                (seance--agent-summary agent))))
+                (truncate-string-to-width (seance--agent-title agent) 40 nil nil t)
+                (or (seance-agent-message agent) ""))))
 
 (defun seance--populate ()
   "Fill `tabulated-list-entries' with the current agents."
@@ -456,7 +450,8 @@ alone, in case you have resized it."
                                ("Context" 9 nil)
                                ("Directory" 32 nil)
                                ("Since" 6 nil)
-                               ("Title" 0 nil)])
+                               ("Title" 40 nil)
+                               ("Message" 0 nil)])
   (setq tabulated-list-padding 1)
   (hl-line-mode 1)
   (add-hook 'tabulated-list-revert-hook #'seance--populate nil t)
@@ -577,28 +572,38 @@ is no current project, in which case ask for a project."
       (project-prompt-project-dir)))
 
 ;;;###autoload
-(defun seance-launch (agent directory)
+(defun seance-launch (agent directory &optional name)
   "Start AGENT in a new ghostel terminal in DIRECTORY.
-AGENT is a name in `seance-agent-commands'.  Interactively, DIRECTORY
-is the current project's root; with a prefix argument, or outside a
-project, choose a project.  Returns the new buffer."
+AGENT is a name in `seance-agent-commands'.  The buffer is named
+\"*AGENT: PROJECT*\", or \"*AGENT: PROJECT (NAME)*\" when NAME is a
+non-empty string, and keeps that name.  Interactively, DIRECTORY is the
+current project's root; with one prefix argument, or outside a project,
+choose a project.  Ask for NAME when `seance-launch-ask-name' is
+non-nil, or with two prefix arguments, which also keep the current
+project.
+Returns the new buffer."
   (interactive (list (seance--read-agent)
-                     (seance--launch-directory current-prefix-arg)))
+                     (seance--launch-directory (equal current-prefix-arg '(4)))
+                     (and (or seance-launch-ask-name
+                              (equal current-prefix-arg '(16)))
+                          (read-string "Name (optional): "))))
   (unless (fboundp 'ghostel-exec)
     (require 'ghostel))
   (let* ((command (or (cdr (assoc agent seance-agent-commands))
                       (user-error "Unknown agent: %s" agent)))
          (directory (file-name-as-directory (expand-file-name directory)))
-         (base (format "%s: %s" agent
-                       (file-name-nondirectory (directory-file-name directory))))
-         (buffer (generate-new-buffer (format "*%s*" base))))
+         (project (file-name-nondirectory (directory-file-name directory)))
+         (name (and name (string-trim name)))
+         (buffer (generate-new-buffer
+                  (if (and name (not (string-empty-p name)))
+                      (format "*%s: %s (%s)*" agent project name)
+                    (format "*%s: %s*" agent project)))))
     (with-current-buffer buffer
       (setq default-directory directory)
       ;; Before display, so `display-buffer-alist' rules can match the mode.
       (ghostel-mode)
-      (when seance-rename-buffers
-        (setq-local seance--base-name base
-                    ghostel-buffer-name-function #'seance--buffer-name)))
+      ;; Keep the name fixed, whatever the user's ghostel setting.
+      (setq-local ghostel-buffer-name-function nil))
     ;; Display first, so the terminal is sized to its window.
     (pop-to-buffer buffer (append display-buffer--same-window-action
                                   '((category . comint))))
