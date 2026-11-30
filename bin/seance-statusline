@@ -13,10 +13,15 @@ if [ -n "${1:-}" ]; then
   printf '%s\n' "$input" | sh -c "$1"
 fi
 
-[ -n "${SEANCE_ID:-}" ] && command -v jq >/dev/null 2>&1 || exit 0
+# SEANCE_ID goes in a file name below, so it must be numeric, as
+# seance-send requires anyway.
+case "${SEANCE_ID:-}" in '' | *[!0-9]*) exit 0 ;; esac
+command -v jq >/dev/null 2>&1 || exit 0
 
-info=$(printf '%s\n' "$input" | jq -c '
-  (.context_window // {}) as $c
+# One jq run: the session ID on the first line, the report on the second.
+parsed=$(printf '%s\n' "$input" | jq -r '
+  (.session_id // "" | gsub("[^A-Za-z0-9-]"; "")),
+  ((.context_window // {}) as $c
   | ($c.current_usage // {}
      | (.input_tokens // 0) + (.cache_creation_input_tokens // 0)
        + (.cache_read_input_tokens // 0)
@@ -25,12 +30,16 @@ info=$(printf '%s\n' "$input" | jq -c '
      model_name: (.model.display_name // .model.id // null),
      context_tokens: $tokens,
      context_percent: (if $tokens then $c.used_percentage else null end)}
+   | tojson)
 ') || exit 0
+session=${parsed%%
+*}
+info=${parsed#*
+}
 
 # The status line runs after every message, so only call Emacs when the
 # numbers change.  The last report Emacs accepted is kept per terminal
 # and session, in a directory only this user can write to.
-session=$(printf '%s\n' "$input" | jq -r '.session_id // "" | gsub("[^A-Za-z0-9-]"; "")')
 dir="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/seance"
 last="$dir/statusline-$SEANCE_ID-$session"
 if [ -f "$last" ] && [ "$(cat "$last")" = "$info" ]; then

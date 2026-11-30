@@ -80,9 +80,8 @@ you have installed the integrations and do not want them loaded twice."
 When non-nil, and `seance-load-integrations' is too, Claude Code runs
 bin/seance-statusline as its status line command.  That reports the
 model and how much of the context window is used to the board, then
-runs the status
-line command from your Claude settings, if any, so the status line looks
-the same as before."
+runs the status line command from your Claude settings, if any, so the
+status line looks the same as before."
   :type 'boolean)
 
 (defcustom seance-launch-ask-name nil
@@ -158,7 +157,8 @@ Called by bin/seance-hook through emacsclient."
     (unless (seance--foreign-p id event)
       (when status
         (seance--update id status event))
-      (seance--update-info id event))))
+      (when (or (seance--update-info id event) status)
+        (seance--refresh)))))
 
 (defun seance--foreign-p (id event)
   "Return non-nil if EVENT is not from the agent tagged ID.
@@ -175,8 +175,8 @@ agent's own process has exited."
   "Record the model and context use in EVENT for the agent tagged ID.
 EVENT carries them as model_name, context_tokens and context_percent,
 any of which may be null when unknown.  A SessionStart event without
-the context fields clears the context use.  Returns t when EVENT had
-something to record."
+the context fields clears the context use.  Returns non-nil if that
+changed anything."
   (when-let* ((agent (gethash id seance--agents)))
     (let ((model (assq 'model_name event))
           (tokens (assq 'context_tokens event))
@@ -193,21 +193,30 @@ something to record."
           (setf (seance-agent-context-tokens agent) (cdr tokens)
                 (seance-agent-context-percent agent) (cdr percent)
                 changed t)))
-      (when changed
-        (seance--refresh))
-      (and (or model tokens percent) t))))
+      changed)))
 
 (defun seance--buffer-for-id (id)
   "Return the live buffer whose terminal is tagged ID, or nil."
-  (seq-find (lambda (buffer) (equal (buffer-local-value 'seance--id buffer) id))
-            (buffer-list)))
+  (let ((known (when-let* ((agent (gethash id seance--agents)))
+                 (seance-agent-buffer agent))))
+    (if (and (buffer-live-p known)
+             (equal (buffer-local-value 'seance--id known) id))
+        known
+      (seq-find (lambda (buffer) (equal (buffer-local-value 'seance--id buffer) id))
+                (buffer-list)))))
+
+(defun seance--buffer-agent (&optional buffer)
+  "Return the agent in BUFFER, or the current buffer, or nil."
+  (when-let* ((id (buffer-local-value 'seance--id (or buffer (current-buffer)))))
+    (gethash id seance--agents)))
 
 (defun seance--watching-p (buffer)
   "Return non-nil if BUFFER is shown in the selected window."
   (eq buffer (window-buffer (selected-window))))
 
 (defun seance--update (id status event)
-  "Set the agent tagged ID to STATUS, using details from hook EVENT."
+  "Set the agent tagged ID to STATUS, using details from hook EVENT.
+The caller redraws the board."
   (let ((buffer (seance--buffer-for-id id)))
     (if (or (eq status 'ended) (not buffer))
         (remhash id seance--agents)
@@ -224,8 +233,7 @@ something to record."
         (when (and (seance--set-status agent status (alist-get 'message event))
                    (memq status seance-notify-statuses)
                    (not watching))
-          (funcall seance-notify-function agent)))))
-  (seance--refresh))
+          (funcall seance-notify-function agent))))))
 
 (defun seance--set-status (agent status &optional message)
   "Set AGENT to STATUS, and return non-nil if that changed its status.
@@ -244,7 +252,7 @@ key it sends to the terminal.  Claude Code runs no hook when you
 interrupt a turn, so Esc or C-c sets a blocked or working agent idle,
 and any other key sets a blocked agent working, as you have answered
 its prompt.  The agent's next hook event overrides either guess."
-  (when-let* ((agent (and seance--id (gethash seance--id seance--agents)))
+  (when-let* ((agent (seance--buffer-agent))
               (status (seance-agent-status agent))
               (new (if (or (eq this-command 'ghostel-send-C-c)
                            (memq last-command-event '(escape 27 3)))
@@ -271,7 +279,7 @@ its prompt.  The agent's next hook event overrides either guess."
            (let ((title (seance--agent-title agent)))
              (if (or (string-empty-p title) (member title seance--generic-titles))
                  ""
-               (format " (%s)" (truncate-string-to-width title 40 nil nil t))))
+               (format " (%s)" (seance--truncate title))))
            (seance--status-label (seance-agent-status agent))
            (if-let* ((text (seance-agent-message agent)))
                (concat " - " text)
@@ -291,22 +299,25 @@ its prompt.  The agent's next hook event overrides either guess."
                     (hash-table-values seance--agents))
         #'seance--agent<))
 
-(defun seance--count (status)
-  "Return how many agents have STATUS."
-  (seq-count (lambda (agent) (eq (seance-agent-status agent) status))
-             (seance--sorted-agents)))
-
 (defun seance--mode-line ()
-  "Return the mode-line lighter for `seance-mode'."
-  (let ((parts (seq-keep (lambda (status)
-                           (let ((count (seance--count status)))
-                             (when (> count 0)
-                               (propertize (format "%d %s" count status)
-                                           'face (seance--status-face status)))))
-                         '(blocked done))))
-    (if parts
-        (concat " [" (string-join parts ", ") "]")
-      "")))
+  "Return the mode-line lighter for `seance-mode'.
+This runs on every mode-line redisplay, so it counts in one pass
+without sorting."
+  (let ((blocked 0) (done 0))
+    (maphash (lambda (_id agent)
+               (when (buffer-live-p (seance-agent-buffer agent))
+                 (pcase (seance-agent-status agent)
+                   ('blocked (cl-incf blocked))
+                   ('done (cl-incf done)))))
+             seance--agents)
+    (let ((parts (seq-keep (lambda (entry)
+                             (when (> (cdr entry) 0)
+                               (propertize (format "%d %s" (cdr entry) (car entry))
+                                           'face (seance--status-face (car entry)))))
+                           `((blocked . ,blocked) (done . ,done)))))
+      (if parts
+          (concat " [" (string-join parts ", ") "]")
+        ""))))
 
 (defun seance--format-age (seconds)
   "Return SECONDS as a short age such as 42s, 5m, 3h or 2d."
@@ -331,6 +342,10 @@ session has a name, so this returns NAME or \"\"."
   (seance--clean-title (with-current-buffer (seance-agent-buffer agent)
                          (and (boundp 'ghostel-title) ghostel-title))))
 
+(defun seance--truncate (string)
+  "Return STRING cut to the width of the board's Title column."
+  (truncate-string-to-width string 40 nil nil t))
+
 (defun seance--agent-summary (agent)
   "Return what AGENT is blocked on, or else its terminal title."
   (or (seance-agent-message agent) (seance--agent-title agent)))
@@ -338,7 +353,7 @@ session has a name, so this returns NAME or \"\"."
 (defun seance--annotation ()
   "Return the current buffer's agent status for ghostel's buffer pickers.
 The value of `ghostel-annotation-function' in tracked buffers."
-  (when-let* ((agent (and seance--id (gethash seance--id seance--agents))))
+  (when-let* ((agent (seance--buffer-agent)))
     (seance--status-label (seance-agent-status agent))))
 
 (defun seance--format-tokens (tokens)
@@ -364,7 +379,7 @@ The value of `ghostel-annotation-function' in tracked buffers."
                 (seance--format-context agent)
                 (abbreviate-file-name (or (seance-agent-cwd agent) ""))
                 (seance--format-age (- (float-time) (seance-agent-changed agent)))
-                (truncate-string-to-width (seance--agent-title agent) 40 nil nil t)
+                (seance--truncate (seance--agent-title agent))
                 (or (seance-agent-message agent) ""))))
 
 (defun seance--populate ()
@@ -410,6 +425,10 @@ alone, in case you have resized it."
 (defun seance--fit-popup (window)
   "Shrink or grow WINDOW to fit the board, up to half the frame."
   (fit-window-to-buffer window (/ (frame-height (window-frame window)) 2)))
+
+(defconst seance--agent-display-action
+  (append display-buffer--same-window-action '((category . comint)))
+  "How `seance-launch' and `seance-switch-to-agent' show an agent.")
 
 (defun seance--list-agent ()
   "Return the live agent on the current line of the board."
@@ -605,8 +624,7 @@ Returns the new buffer."
       ;; Keep the name fixed, whatever the user's ghostel setting.
       (setq-local ghostel-buffer-name-function nil))
     ;; Display first, so the terminal is sized to its window.
-    (pop-to-buffer buffer (append display-buffer--same-window-action
-                                  '((category . comint))))
+    (pop-to-buffer buffer seance--agent-display-action)
     (condition-case err
         (ghostel-exec buffer (car command)
                       (append (and seance-load-integrations
@@ -632,8 +650,7 @@ Returns the new buffer."
 
 (defun seance--mark-seen (&rest _)
   "Mark a finished agent idle once its buffer is selected."
-  (when-let* ((id (buffer-local-value 'seance--id (window-buffer (selected-window))))
-              (agent (gethash id seance--agents))
+  (when-let* ((agent (seance--buffer-agent (window-buffer (selected-window))))
               ((eq (seance-agent-status agent) 'done)))
     (seance--set-status agent 'idle)
     (seance--refresh)))
@@ -681,8 +698,7 @@ one that is not the current buffer."
 Interactively, choose from the tracked agents, the ones most in need of
 attention first."
   (interactive (list (seance--read-agent-buffer "Agent")))
-  (pop-to-buffer buffer (append display-buffer--same-window-action
-                                '((category . comint)))))
+  (pop-to-buffer buffer seance--agent-display-action))
 
 (defvar-keymap seance-command-map
   "a" #'seance-launch
