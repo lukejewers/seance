@@ -23,6 +23,22 @@ hooks and `emacsclient`; there is no server or multiplexer to run.
   `completing-read`, showing status, title and directory, most urgent
   first. Ghostel's own pickers (`ghostel-list-buffers`, `ghostel-project`)
   also show agent status.
+- `M-x seance-transcript-toggle` in an agent's buffer shows its
+  conversation as Markdown in a read-only buffer, in the same window, at
+  the latest reply. Your prompts are top-level headings, replies are under
+  them, and each tool call is one line; thinking and tool output are left
+  out. Toggle again, or press `q`, to go back to the agent; `g` rereads
+  the conversation. It's read from the session file Claude Code or Pi keeps, so
+  nothing is built while the agent is working. Set
+  `seance-transcript-major-mode` to change the mode (by default
+  `markdown-mode` if you have it). For Pi it follows the branch you're
+  on, as `/tree` shows it.
+- With `emacsclient` as your `$EDITOR`, pressing Ctrl+G in an agent's
+  buffer opens the prompt in Emacs with the agent's transcript
+  above it, so you can read back and copy from the conversation while you
+  write. `C-x #` sends the prompt and closes the transcript. In the prompt,
+  `C-c a t` hides or shows the transcript; set
+  `seance-transcript-with-prompt` to nil to show it only when you ask.
 - The mode line shows `[2 blocked, 1 done]` when an agent needs you.
 - You get a message when an agent blocks or finishes and its buffer isn't
   in the selected window. A finished agent returns to idle once you view
@@ -103,6 +119,7 @@ compaction.
 | `C-c a l`   | `seance` (the board)      |
 | `C-c a C-b` | `seance` (alias)          |
 | `C-c a n`   | `seance-next`             |
+| `C-c a t`   | `seance-transcript-toggle` |
 
 Only terminals spawned after `seance-mode` is enabled are tracked.
 

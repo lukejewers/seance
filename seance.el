@@ -108,7 +108,8 @@ nil, `seance-launch' asks only with two prefix arguments."
   "Face for idle agents.")
 
 (cl-defstruct (seance-agent (:constructor seance-agent-create))
-  id buffer status message cwd changed context-tokens context-percent model pid)
+  id buffer status message cwd changed context-tokens context-percent model pid
+  transcript)
 
 (defvar seance--agents (make-hash-table :test #'equal)
   "Agents keyed by SEANCE_ID.")
@@ -176,12 +177,16 @@ agent's own process has exited."
 EVENT carries them as model_name, context_tokens and context_percent,
 any of which may be null when unknown.  A SessionStart event without
 the context fields clears the context use.  Returns non-nil if that
-changed anything."
+changed anything shown on the board.  Also records EVENT's
+transcript_path, which the board does not show."
   (when-let* ((agent (gethash id seance--agents)))
     (let ((model (assq 'model_name event))
           (tokens (assq 'context_tokens event))
           (percent (assq 'context_percent event))
+          (transcript (alist-get 'transcript_path event))
           (changed nil))
+      (when (stringp transcript)
+        (setf (seance-agent-transcript agent) transcript))
       (when model
         (unless (equal (seance-agent-model agent) (cdr model))
           (setf (seance-agent-model agent) (cdr model)
@@ -700,12 +705,357 @@ attention first."
   (interactive (list (seance--read-agent-buffer "Agent")))
   (pop-to-buffer buffer seance--agent-display-action))
 
+;;; Transcripts
+
+(defcustom seance-transcript-major-mode
+  (if (fboundp 'markdown-mode) 'markdown-mode 'text-mode)
+  "Major mode for transcript buffers, which hold Markdown."
+  :type 'function)
+
+(defvar-local seance--transcript-source nil
+  "The agent buffer whose conversation this transcript buffer shows.")
+
+(defvar-keymap seance-transcript-mode-map
+  "q" #'seance-transcript-toggle
+  "g" #'seance-transcript-refresh)
+
+(define-minor-mode seance-transcript-mode
+  "Minor mode for an agent's transcript buffer.
+\\<seance-transcript-mode-map>\\[seance-transcript-toggle] goes back to \
+the agent and \\[seance-transcript-refresh] rereads the conversation."
+  :lighter " Transcript")
+
+(defconst seance--tool-input-keys
+  '(command file_path path pattern url query description prompt skill)
+  "Tool inputs that best describe a tool call, most telling first.")
+
+(defun seance--read-json-lines (file &optional regexp)
+  "Return the JSON objects on the lines of FILE, as alists, in order.
+When REGEXP is non-nil, only parse lines it matches.  Lines that don't
+parse are skipped, so a line still being written is too."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (goto-char (point-min))
+    (let ((objects nil))
+      (while (not (eobp))
+        (let ((start (point))
+              (end (line-end-position)))
+          (when (or (not regexp) (re-search-forward regexp end t))
+            (goto-char start)
+            (push (ignore-errors (json-parse-buffer :object-type 'alist
+                                                    :array-type 'list
+                                                    :null-object nil
+                                                    :false-object nil))
+                  objects))
+          (goto-char end)
+          (forward-line 1)))
+      (nreverse (delq nil objects)))))
+
+(defun seance--transcript-prompt (content)
+  "Return what the user wrote in message CONTENT, or nil if nothing.
+CONTENT is a string or a list of content blocks.  Tool results, and
+the markup Claude Code records for slash commands, give nil."
+  (let ((text (string-trim
+               (if (stringp content)
+                   content
+                 (mapconcat (lambda (block)
+                              (if (equal (alist-get 'type block) "text")
+                                  (alist-get 'text block)
+                                ""))
+                            content "\n\n")))))
+    (unless (or (string-empty-p text)
+                (string-match-p "\\`<\\(?:command-\\|local-command-\\)" text))
+      text)))
+
+(defun seance--claude-transcript (file)
+  "Return the conversation in Claude Code transcript FILE as items.
+See `seance--insert-transcript' for the items."
+  (let ((items nil))
+    (dolist (entry (seance--read-json-lines
+                    file "\"type\":\"\\(?:user\\|assistant\\)\""))
+      (let ((content (alist-get 'content (alist-get 'message entry))))
+        (unless (or (alist-get 'isSidechain entry)
+                    (alist-get 'isMeta entry)
+                    (alist-get 'isCompactSummary entry))
+          (pcase (alist-get 'type entry)
+            ("user"
+             (when-let* ((prompt (seance--transcript-prompt content)))
+               (push (if (string-prefix-p "[Request interrupted" prompt)
+                         '(note "Interrupted")
+                       (list 'prompt prompt))
+                     items)))
+            ("assistant"
+             (dolist (block (and (listp content) content))
+               (pcase (alist-get 'type block)
+                 ("text" (push (list 'text (alist-get 'text block)) items))
+                 ("tool_use" (push (list 'tool (alist-get 'name block)
+                                         (alist-get 'input block))
+                                   items)))))))))
+    (nreverse items)))
+
+(defun seance--pi-branch (entries)
+  "Return the entries on the current branch of Pi session ENTRIES.
+Pi keeps every branch of a session in one file, linked by parentId,
+and the last entry is where you are.  Walk back from it to the root."
+  (let ((by-id (make-hash-table :test #'equal))
+        (leaf nil))
+    (dolist (entry entries)
+      (when-let* ((id (alist-get 'id entry))
+                  ((not (equal (alist-get 'type entry) "session"))))
+        (puthash id entry by-id)
+        (setq leaf entry)))
+    (let ((branch nil)
+          (seen (make-hash-table :test #'equal)))
+      (while (and leaf (not (gethash (alist-get 'id leaf) seen)))
+        (puthash (alist-get 'id leaf) t seen)
+        (push leaf branch)
+        (setq leaf (gethash (alist-get 'parentId leaf) by-id)))
+      branch)))
+
+(defun seance--pi-transcript (file)
+  "Return the conversation in Pi session FILE as items.
+See `seance--insert-transcript' for the items."
+  (let ((items nil))
+    (dolist (entry (seance--pi-branch (seance--read-json-lines file)))
+      (when (equal (alist-get 'type entry) "message")
+        (let* ((message (alist-get 'message entry))
+               (content (alist-get 'content message)))
+          (pcase (alist-get 'role message)
+            ("user"
+             (when-let* ((prompt (seance--transcript-prompt content)))
+               (push (list 'prompt prompt) items)))
+            ("assistant"
+             (dolist (block (and (listp content) content))
+               (pcase (alist-get 'type block)
+                 ("text" (push (list 'text (alist-get 'text block)) items))
+                 ("toolCall" (push (list 'tool (alist-get 'name block)
+                                         (alist-get 'arguments block))
+                                   items))))
+             (pcase (alist-get 'stopReason message)
+               ("aborted" (push '(note "Interrupted") items))
+               ("error" (push (list 'note
+                                    (concat "Error"
+                                            (when-let* ((text (alist-get 'errorMessage
+                                                                         message)))
+                                              (concat ": " text))))
+                              items))))))))
+    (nreverse items)))
+
+(defun seance--pi-session-p (file)
+  "Return non-nil if FILE is a Pi session, which starts with a header."
+  (with-temp-buffer
+    (insert-file-contents file nil 0 200)
+    (looking-at-p "{\"type\":\"session\"")))
+
+(defun seance--transcript (file)
+  "Return (AGENT . ITEMS): who replies in transcript FILE, and what was said."
+  (if (seance--pi-session-p file)
+      (cons "Pi" (seance--pi-transcript file))
+    (cons "Claude" (seance--claude-transcript file))))
+
+(defun seance--tool-summary (name input)
+  "Return a one-line summary of a call to tool NAME with INPUT, an alist."
+  (let* ((detail (seq-some (lambda (key)
+                             (let ((value (and (consp input) (alist-get key input))))
+                               (and (stringp value) (not (string-empty-p value))
+                                    value)))
+                           seance--tool-input-keys))
+         (summary (concat name
+                          (and detail
+                               (concat ": " (truncate-string-to-width
+                                             (car (split-string detail "\n"))
+                                             100 nil nil t))))))
+    (if (string-search "`" summary)
+        (format "`` %s ``" summary)
+      (format "`%s`" summary))))
+
+(defun seance--insert-transcript (agent items)
+  "Insert a conversation with AGENT as Markdown at point.
+ITEMS are, in order, (prompt TEXT) for what you wrote, (text TEXT) and
+\(tool NAME INPUT) for the agent's replies and tool calls, and (note
+TEXT) for things such as an interruption.  Each prompt is a level-one
+heading, so outline commands move between turns.  Replies are under a
+level-two heading naming AGENT, with each tool call as a one-line list
+item."
+  (let ((last nil))                     ; nil, text or tool
+    (cl-flet ((put (kind &rest strings)
+                (when (and (eq last 'tool) (not (eq kind 'tool)))
+                  (insert "\n"))
+                (apply #'insert strings)
+                (setq last kind))
+              (reply ()
+                (unless last
+                  (insert "## " agent "\n\n"))))
+      (dolist (item items)
+        (pcase item
+          (`(prompt ,text)
+           (put nil "# You\n\n" text "\n\n"))
+          (`(text ,text)
+           (let ((text (string-trim (or text ""))))
+             (unless (string-empty-p text)
+               (reply)
+               (put 'text text "\n\n"))))
+          (`(tool ,name ,input)
+           (reply)
+           (put 'tool "- " (seance--tool-summary name input) "\n"))
+          (`(note ,text)
+           (put 'text "*" text "*\n\n")))))
+    (when (eq last 'tool)
+      (insert "\n"))))
+
+(defun seance--transcript-file (buffer)
+  "Return the transcript file of the agent in BUFFER.
+Signal a `user-error' if it is not an agent or has none yet."
+  (let* ((agent (or (seance--buffer-agent buffer)
+                    (user-error "%s is not a seance agent" (buffer-name buffer))))
+         (file (seance-agent-transcript agent)))
+    (unless (and file (file-readable-p file))
+      (user-error "No transcript for %s yet" (buffer-name buffer)))
+    file))
+
+(defun seance--render-transcript (buffer source)
+  "Fill transcript BUFFER with the conversation of agent buffer SOURCE."
+  (let ((transcript (seance--transcript (seance--transcript-file source))))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (seance--insert-transcript (car transcript) (cdr transcript))))))
+
+(defun seance--transcript-buffer (source)
+  "Return the transcript buffer for agent buffer SOURCE, creating it."
+  (let ((buffer (get-buffer-create
+                 (format "*%s transcript*"
+                         (string-trim (buffer-name source) "\\*" "\\*")))))
+    (with-current-buffer buffer
+      (unless (eq major-mode seance-transcript-major-mode)
+        (funcall seance-transcript-major-mode))
+      (seance-transcript-mode 1)
+      (setq seance--transcript-source source
+            buffer-read-only t))
+    buffer))
+
+(defun seance-transcript-refresh ()
+  "Reread the conversation into this transcript buffer.
+Point stays where it was, or at the end if it was there."
+  (interactive)
+  (let ((source seance--transcript-source)
+        (at-end (eobp))
+        (pos (point)))
+    (unless (buffer-live-p source)
+      (user-error "The agent's buffer has been killed"))
+    (seance--render-transcript (current-buffer) source)
+    (goto-char (if at-end (point-max) (min pos (point-max))))))
+
+;;; The transcript beside the agent's prompt editor
+
+(defcustom seance-transcript-with-prompt t
+  "Whether to show an agent's transcript while you edit its prompt.
+Claude Code's and Pi's Ctrl+G open the prompt in $EDITOR.  When that is
+emacsclient and you pressed Ctrl+G in an agent's buffer, the agent's
+transcript shows above the prompt until you finish with `server-edit'.
+Either way, `seance-transcript-toggle' in the prompt shows or hides it."
+  :type 'boolean)
+
+(defconst seance--prompt-file-regexp
+  "/\\(?:claude-prompt-[^/]*\\.md\\|pi-editor-[^/]*/prompt\\.md\\)\\'"
+  "Matches the file Claude Code's or Pi's Ctrl+G opens in the editor.")
+
+(defvar-local seance--prompt-source nil
+  "The agent buffer whose prompt this buffer edits.")
+
+(defvar-local seance--prompt-transcript-window nil
+  "The window showing the transcript beside this prompt buffer.")
+
+(defun seance--note-prompt-source ()
+  "Record which agent the prompt file being visited is for.
+Runs from `server-visit-hook', while the window you pressed Ctrl+G in
+is still selected and still shows the agent."
+  (when-let* ((file buffer-file-name)
+              ((string-match-p seance--prompt-file-regexp file))
+              (source (window-buffer (selected-window)))
+              ((seance--buffer-agent source)))
+    (setq seance--prompt-source source)))
+
+(defun seance--show-prompt-transcript ()
+  "Show the agent's transcript above this prompt buffer, at its end."
+  (let* ((source seance--prompt-source)
+         (buffer (progn (unless (buffer-live-p source)
+                          (user-error "The agent's buffer has been killed"))
+                        (seance--transcript-file source)
+                        (seance--transcript-buffer source)))
+         (window (progn
+                   (seance--render-transcript buffer source)
+                   (display-buffer buffer `((display-buffer-in-direction)
+                                            (direction . above)
+                                            (window . ,(selected-window))
+                                            (window-height . 0.6))))))
+    (when window
+      (setq seance--prompt-transcript-window window)
+      (set-window-parameter window 'seance-beside-prompt t)
+      (with-selected-window window
+        (goto-char (point-max))
+        (recenter -1)))))
+
+(defun seance--hide-prompt-transcript ()
+  "Close the transcript window beside this prompt buffer, if it is open."
+  (let ((window seance--prompt-transcript-window))
+    (setq seance--prompt-transcript-window nil)
+    (when (and (window-live-p window)
+               (buffer-local-value 'seance-transcript-mode (window-buffer window)))
+      (quit-restore-window window 'bury))))
+
+(defun seance--prompt-opened ()
+  "Show the transcript above a prompt buffer emacsclient has just shown.
+Runs from `server-switch-hook'."
+  (with-current-buffer (window-buffer (selected-window))
+    (when (and seance-transcript-with-prompt seance--prompt-source)
+      ;; Before the agent's first event there is no transcript to show.
+      (ignore-error user-error
+        (seance--show-prompt-transcript)))))
+
+(defun seance--prompt-done ()
+  "Close the transcript beside the prompt buffer being finished.
+Runs from `server-done-hook', also when the prompt buffer is killed."
+  (when seance--prompt-source
+    (seance--hide-prompt-transcript)))
+
+;;;###autoload
+(defun seance-transcript-toggle ()
+  "Switch between an agent's terminal and its conversation as Markdown.
+In an agent buffer, read the agent's Claude Code or Pi transcript into a
+read-only buffer and show it at the end, in the same window.  In that
+transcript buffer, go back to the agent.  In a prompt opened by Claude
+Code's or Pi's Ctrl+G, show or hide the transcript above it."
+  (interactive)
+  (cond
+   (seance--prompt-source
+    (if (window-live-p seance--prompt-transcript-window)
+        (seance--hide-prompt-transcript)
+      (seance--show-prompt-transcript)))
+   ((window-parameter nil 'seance-beside-prompt)
+    (set-window-parameter nil 'seance-beside-prompt nil)
+    (quit-restore-window nil 'bury))
+   (seance-transcript-mode
+    (let ((source seance--transcript-source))
+      (unless (buffer-live-p source)
+        (user-error "The agent's buffer has been killed"))
+      (pop-to-buffer source display-buffer--same-window-action)))
+   (t
+    (let* ((source (current-buffer))
+           (buffer (progn (seance--transcript-file source)
+                          (seance--transcript-buffer source))))
+      (seance--render-transcript buffer source)
+      (pop-to-buffer buffer display-buffer--same-window-action)
+      ;; After display, which may restore this window's old point.
+      (goto-char (point-max))))))
+
 (defvar-keymap seance-command-map
   "a" #'seance-launch
   "b" #'seance-switch-to-agent
   "l" #'seance
   "C-b" #'seance
-  "n" #'seance-next)
+  "n" #'seance-next
+  "t" #'seance-transcript-toggle)
 
 ;;;###autoload
 (define-minor-mode seance-mode
@@ -721,13 +1071,19 @@ Only terminals spawned while this mode is on are tracked."
         (add-hook 'kill-buffer-hook #'seance--forget-current-buffer)
         (add-hook 'window-selection-change-functions #'seance--mark-seen)
         (add-hook 'window-buffer-change-functions #'seance--mark-seen)
+        (add-hook 'server-visit-hook #'seance--note-prompt-source)
+        (add-hook 'server-switch-hook #'seance--prompt-opened)
+        (add-hook 'server-done-hook #'seance--prompt-done)
         (advice-add 'ghostel--on-user-input :after #'seance--note-input))
     (advice-remove 'ghostel--on-user-input #'seance--note-input)
     (seance--stop-refresh-timer)
     (remove-hook 'ghostel-pre-spawn-hook #'seance--tag-terminal)
     (remove-hook 'kill-buffer-hook #'seance--forget-current-buffer)
     (remove-hook 'window-selection-change-functions #'seance--mark-seen)
-    (remove-hook 'window-buffer-change-functions #'seance--mark-seen)))
+    (remove-hook 'window-buffer-change-functions #'seance--mark-seen)
+    (remove-hook 'server-visit-hook #'seance--note-prompt-source)
+    (remove-hook 'server-switch-hook #'seance--prompt-opened)
+    (remove-hook 'server-done-hook #'seance--prompt-done)))
 
 (provide 'seance)
 ;;; seance.el ends here

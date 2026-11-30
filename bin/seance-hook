@@ -5,6 +5,6 @@
 # nothing else.  Always exits 0 and prints nothing, as Claude Code adds
 # the output of some hooks to the conversation.  See README.md.
 exec "$(dirname "$0")/seance-send" '
-  {hook_event_name, notification_type, message, cwd, agent_id, reason}
+  {hook_event_name, notification_type, message, cwd, agent_id, reason, transcript_path}
     + with_entries(select(.key | IN("model_name", "context_tokens", "context_percent", "pid")))
 ' >/dev/null

@@ -817,4 +817,332 @@ The user's Claude settings hold the JSON string USER, unless it is nil."
   (should (file-executable-p (expand-file-name "bin/seance-hook" seance--root)))
   (should (file-executable-p (expand-file-name "bin/seance-statusline" seance--root))))
 
+;;; Transcripts
+
+(ert-deftest seance-test-hook-passes-transcript-path ()
+  (let* ((input "{\"hook_event_name\":\"Stop\",\"transcript_path\":\"/tmp/s.jsonl\"}")
+         (form (nth 1 (seance-test-run-hook '("SEANCE_ID=1") input))))
+    (should (equal (alist-get 'transcript_path
+                              (json-parse-string (nth 2 form) :object-type 'alist))
+                   "/tmp/s.jsonl"))))
+
+(ert-deftest seance-test-report-records-transcript ()
+  (seance-test-with-terminal _terminal
+    (seance-test-report "1" 'hook_event_name "SessionStart" 'transcript_path "/tmp/a.jsonl")
+    (let ((agent (gethash "1" seance--agents)))
+      (should (equal (seance-agent-transcript agent) "/tmp/a.jsonl"))
+      ;; Events without a path, such as Pi's, keep the one recorded.
+      (seance-test-report "1" 'hook_event_name "Stop" 'transcript_path :null)
+      (should (equal (seance-agent-transcript agent) "/tmp/a.jsonl"))
+      ;; /clear starts a new session file.
+      (seance-test-report "1" 'hook_event_name "SessionStart" 'transcript_path "/tmp/b.jsonl")
+      (should (equal (seance-agent-transcript agent) "/tmp/b.jsonl")))))
+
+(defconst seance-test-transcript-lines
+  '(((type . "permission-mode") (permissionMode . "default"))
+    ((type . "user") (isMeta . t) (message (role . "user") (content . "Caveat: ignore")))
+    ((type . "user") (message (role . "user")
+                              (content . "<command-name>/model</command-name>")))
+    ((type . "user") (message (role . "user") (content . "Fix the bug")))
+    ((type . "assistant") (message (role . "assistant")
+                                   (content . [((type . "thinking") (thinking . "hmm"))])))
+    ((type . "assistant") (message (role . "assistant")
+                                   (content . [((type . "text") (text . "Looking."))])))
+    ((type . "assistant") (message (role . "assistant")
+                                   (content . [((type . "tool_use") (name . "Bash")
+                                                (input (command . "make test\nmore")
+                                                       (description . "Run tests")))])))
+    ((type . "assistant") (message (role . "assistant")
+                                   (content . [((type . "tool_use") (name . "Grep")
+                                                (input (pattern . "a`b")))])))
+    ((type . "user") (message (role . "user")
+                              (content . [((type . "tool_result") (content . "ok"))])))
+    ((type . "assistant") (isSidechain . t)
+     (message (role . "assistant") (content . [((type . "text") (text . "subagent"))])))
+    ((type . "assistant") (message (role . "assistant")
+                                   (content . [((type . "text") (text . "Fixed it."))])))
+    ((type . "user") (message (role . "user")
+                              (content . [((type . "text") (text . "Next"))])))
+    ((type . "user") (message (role . "user")
+                              (content . [((type . "text")
+                                           (text . "[Request interrupted by user]"))]))))
+  "A Claude Code transcript, one JSON object per element.")
+
+(defmacro seance-test-with-transcript (file &rest body)
+  "Run BODY with FILE bound to a transcript file of the test lines.
+It ends with a half-written line, as a file being appended to may."
+  (declare (indent 1))
+  `(let ((,file (make-temp-file "seance-transcript" nil ".jsonl")))
+     (unwind-protect
+         (progn
+           (with-temp-file ,file
+             (dolist (line seance-test-transcript-lines)
+               (insert (json-serialize line) "\n"))
+             (insert "{\"type\":\"assistant\",\"message\":{"))
+           ,@body)
+       (delete-file ,file))))
+
+(defconst seance-test-transcript-markdown
+  "# You
+
+Fix the bug
+
+## Claude
+
+Looking.
+
+- `Bash: make test`
+- `` Grep: a`b ``
+
+Fixed it.
+
+# You
+
+Next
+
+*Interrupted*
+
+"
+  "The Markdown for `seance-test-transcript-lines'.")
+
+(defun seance-test-transcript-markdown (file)
+  "Return the Markdown seance makes of transcript FILE."
+  (with-temp-buffer
+    (let ((transcript (seance--transcript file)))
+      (seance--insert-transcript (car transcript) (cdr transcript)))
+    (buffer-string)))
+
+(ert-deftest seance-test-transcript-renders-markdown ()
+  (seance-test-with-transcript file
+    (should (equal (seance-test-transcript-markdown file)
+                   seance-test-transcript-markdown))))
+
+(defconst seance-test-pi-session-lines
+  '(((type . "session") (version . 3) (id . "uuid") (cwd . "/tmp/project"))
+    ((type . "message") (id . "s1") (parentId . :null)
+     (message (role . "system") (content . "") (sections (preamble . "You are"))))
+    ((type . "model_change") (id . "m1") (parentId . "s1") (modelId . "x"))
+    ((type . "message") (id . "u1") (parentId . "m1")
+     (message (role . "user") (content . "Fix the bug")))
+    ((type . "message") (id . "a1") (parentId . "u1")
+     (message (role . "assistant") (stopReason . "toolUse")
+              (content . [((type . "thinking") (thinking . "hmm"))
+                          ((type . "text") (text . "Looking."))
+                          ((type . "toolCall") (id . "c1") (name . "bash")
+                           (arguments (command . "make test")))
+                          ((type . "toolCall") (id . "c2") (name . "read")
+                           (arguments (path . "seance.el")))])))
+    ((type . "message") (id . "r1") (parentId . "a1")
+     (message (role . "toolResult") (toolCallId . "c1") (toolName . "bash")
+              (content . [((type . "text") (text . "ok"))])))
+    ;; A branch you left with /tree.
+    ((type . "message") (id . "u2") (parentId . "r1")
+     (message (role . "user") (content . "Abandoned idea")))
+    ((type . "message") (id . "a2") (parentId . "u2")
+     (message (role . "assistant") (stopReason . "stop")
+              (content . [((type . "text") (text . "Not shown."))])))
+    ;; The branch you are on, continuing from r1.
+    ((type . "message") (id . "a3") (parentId . "r1")
+     (message (role . "assistant") (stopReason . "stop")
+              (content . [((type . "text") (text . "Fixed it."))])))
+    ((type . "message") (id . "u3") (parentId . "a3")
+     (message (role . "user") (content . [((type . "text") (text . "Next"))])))
+    ((type . "message") (id . "a4") (parentId . "u3")
+     (message (role . "assistant") (stopReason . "aborted") (content . [])))
+    ((type . "message") (id . "u4") (parentId . "a4")
+     (message (role . "user") (content . "Again")))
+    ((type . "message") (id . "a5") (parentId . "u4")
+     (message (role . "assistant") (stopReason . "error")
+              (errorMessage . "rate limited") (content . []))))
+  "A Pi session, one JSON object per element.")
+
+(ert-deftest seance-test-pi-transcript-renders-markdown ()
+  (let ((file (make-temp-file "seance-pi" nil ".jsonl")))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (dolist (line seance-test-pi-session-lines)
+              (insert (json-serialize line) "\n")))
+          (should (equal (seance-test-transcript-markdown file)
+                         "# You
+
+Fix the bug
+
+## Pi
+
+Looking.
+
+- `bash: make test`
+- `read: seance.el`
+
+Fixed it.
+
+# You
+
+Next
+
+*Interrupted*
+
+# You
+
+Again
+
+*Error: rate limited*
+
+")))
+      (delete-file file))))
+
+(ert-deftest seance-test-transcript-toggle ()
+  (seance-test-with-transcript file
+    (seance-test-with-terminal terminal
+      (let ((seance-transcript-major-mode 'text-mode)
+            (transcript nil))
+        (seance-test-report "1" 'hook_event_name "SessionStart" 'transcript_path file)
+        (switch-to-buffer terminal)
+        (unwind-protect
+            (progn
+              (seance-transcript-toggle)
+              (setq transcript (current-buffer))
+              (should (equal (buffer-name) "*seance-test transcript*"))
+              (should (eq (window-buffer) transcript))
+              (should (equal (buffer-string) seance-test-transcript-markdown))
+              (should (eobp))
+              (should buffer-read-only)
+              ;; g rereads and keeps point.
+              (goto-char (point-min))
+              (with-temp-buffer
+                (insert-file-contents file)
+                (goto-char (point-max))
+                (insert "}}\n" (json-serialize '((type . "user")
+                                                  (message (content . "Again")))) "\n")
+                (write-region nil nil file))
+              (seance-transcript-refresh)
+              (should (bobp))
+              (should (string-suffix-p "# You\n\nAgain\n\n" (buffer-string)))
+              ;; Toggling again goes back to the agent.
+              (seance-transcript-toggle)
+              (should (eq (window-buffer) terminal)))
+          (when (buffer-live-p transcript)
+            (kill-buffer transcript)))))))
+
+(defmacro seance-test-with-prompt (terminal prompt &rest body)
+  "Run BODY as if Ctrl+G in agent buffer TERMINAL opened buffer PROMPT.
+Runs the server hooks seance uses, in the order emacsclient would."
+  (declare (indent 2))
+  (let ((file (make-symbol "file")))
+    `(seance-test-with-transcript ,file
+       (seance-test-with-terminal ,terminal
+         (let ((seance-transcript-major-mode 'text-mode)
+               (seance-transcript-with-prompt t)
+               (,prompt (generate-new-buffer "claude-prompt-abc.md")))
+           (seance-test-report "1" 'hook_event_name "SessionStart" 'transcript_path ,file)
+           (delete-other-windows)
+           (switch-to-buffer ,terminal)
+           (unwind-protect
+               (progn
+                 (with-current-buffer ,prompt
+                   (setq buffer-file-name "/tmp/claude-prompt-abc.md")
+                   (seance--note-prompt-source))
+                 (switch-to-buffer ,prompt)
+                 (seance--prompt-opened)
+                 ,@body)
+             (with-current-buffer ,prompt
+               (setq buffer-file-name nil))
+             (kill-buffer ,prompt)
+             (when-let* ((transcript (get-buffer "*seance-test transcript*")))
+               (kill-buffer transcript))
+             (delete-other-windows)))))))
+
+(defun seance-test-transcript-window ()
+  "Return the window above the selected one if it shows a transcript."
+  (when-let* ((window (window-in-direction 'above)))
+    (and (buffer-local-value 'seance-transcript-mode (window-buffer window))
+         window)))
+
+(ert-deftest seance-test-prompt-shows-transcript ()
+  (seance-test-with-prompt terminal prompt
+    (should (eq (window-buffer) prompt))
+    (let ((window (seance-test-transcript-window)))
+      (should window)
+      (should (= (window-point window)
+                 (with-current-buffer (window-buffer window) (point-max)))))
+    ;; The toggle hides and shows it.
+    (with-current-buffer prompt
+      (seance-transcript-toggle)
+      (should-not (seance-test-transcript-window))
+      (should (one-window-p))
+      (seance-transcript-toggle)
+      (should (seance-test-transcript-window)))
+    ;; Finishing the prompt closes it.
+    (with-current-buffer prompt
+      (seance--prompt-done))
+    (should (one-window-p))
+    (should (eq (window-buffer) prompt))))
+
+(ert-deftest seance-test-prompt-transcript-quits-with-q ()
+  (seance-test-with-prompt terminal prompt
+    (select-window (seance-test-transcript-window))
+    (seance-transcript-toggle)
+    (should (one-window-p))
+    (should (eq (window-buffer) prompt))))
+
+(ert-deftest seance-test-prompt-transcript-can-be-off ()
+  (let ((seance-transcript-with-prompt nil)
+        (seance-transcript-major-mode 'text-mode))
+    (seance-test-with-transcript file
+      (seance-test-with-terminal terminal
+        (seance-test-report "1" 'hook_event_name "SessionStart" 'transcript_path file)
+        (delete-other-windows)
+        (switch-to-buffer terminal)
+        (let ((prompt (generate-new-buffer "claude-prompt-abc.md")))
+          (unwind-protect
+              (with-current-buffer prompt
+                (setq buffer-file-name "/tmp/claude-prompt-abc.md")
+                (seance--note-prompt-source)
+                (should (eq seance--prompt-source terminal))
+                (switch-to-buffer prompt)
+                (seance--prompt-opened)
+                (should (one-window-p))
+                ;; The toggle still shows it.
+                (seance-transcript-toggle)
+                (should (seance-test-transcript-window))
+                (seance--prompt-done)
+                (should (one-window-p))
+                (setq buffer-file-name nil))
+            (kill-buffer prompt)
+            (when-let* ((transcript (get-buffer "*seance-test transcript*")))
+              (kill-buffer transcript))))))))
+
+(ert-deftest seance-test-prompt-ignores-other-files ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "SessionStart")
+    (switch-to-buffer terminal)
+    (dolist (name '("/tmp/notes.md" "/tmp/prompt.md" "/tmp/claude-prompt-abc.md"
+                    "/tmp/pi-editor-x1/prompt.md"))
+      (with-temp-buffer
+        (setq buffer-file-name name)
+        ;; Only a prompt file opened from an agent's window counts.
+        (seance--note-prompt-source)
+        (should (eq (and seance--prompt-source t)
+                    (and (member name '("/tmp/claude-prompt-abc.md"
+                                        "/tmp/pi-editor-x1/prompt.md"))
+                         t)))
+        (setq buffer-file-name nil))))
+  (with-temp-buffer
+    (setq buffer-file-name "/tmp/claude-prompt-abc.md")
+    (save-window-excursion
+      (switch-to-buffer (get-buffer-create "*not an agent*"))
+      (seance--note-prompt-source))
+    (should-not seance--prompt-source)
+    (setq buffer-file-name nil)
+    (kill-buffer "*not an agent*")))
+
+(ert-deftest seance-test-transcript-toggle-errors ()
+  (with-temp-buffer
+    (should-error (seance-transcript-toggle) :type 'user-error))
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "SessionStart")
+    (with-current-buffer terminal
+      (should-error (seance-transcript-toggle) :type 'user-error))))
+
 ;;; seance-test.el ends here

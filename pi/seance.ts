@@ -45,6 +45,15 @@ export default function (pi: ExtensionAPI) {
 
   type Model = { id: string; name: string };
 
+  // Where the event happened, and the session file seance reads the
+  // conversation from.  Pi only creates the file at the first prompt.
+  function where(ctx: {
+    cwd: string;
+    sessionManager: { getSessionFile(): string | undefined };
+  }) {
+    return { cwd: ctx.cwd, transcript_path: ctx.sessionManager.getSessionFile() ?? null };
+  }
+
   // The model and how much of the context window is used.  Pi reports
   // null tokens when it doesn't know, such as straight after a compaction.
   function reportInfo(
@@ -65,7 +74,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", (_event, ctx) => {
     running = false;
-    report({ hook_event_name: "SessionStart", cwd: ctx.cwd });
+    report({ hook_event_name: "SessionStart", ...where(ctx) });
     reportInfo(ctx);
   });
 
@@ -79,7 +88,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_start", (_event, ctx) => {
     running = true;
-    report({ hook_event_name: "UserPromptSubmit", cwd: ctx.cwd });
+    report({ hook_event_name: "UserPromptSubmit", ...where(ctx) });
   });
 
   // A dialog from an extension, such as a confirmation before a tool runs.
@@ -88,18 +97,18 @@ export default function (pi: ExtensionAPI) {
       hook_event_name: "Notification",
       notification_type: "ui_prompt",
       message: event.title ?? `Waiting on ${event.kind}`,
-      cwd: ctx.cwd,
+      ...where(ctx),
     });
   });
 
   pi.on("ui_prompt_end", (_event, ctx) => {
-    report({ hook_event_name: running ? "UserPromptSubmit" : "Interrupt", cwd: ctx.cwd });
+    report({ hook_event_name: running ? "UserPromptSubmit" : "Interrupt", ...where(ctx) });
   });
 
   // Unlike agent_end, Pi will not carry on by itself after agent_settled.
   pi.on("agent_settled", (event, ctx) => {
     running = false;
-    report({ hook_event_name: event.aborted ? "Interrupt" : "Stop", cwd: ctx.cwd });
+    report({ hook_event_name: event.aborted ? "Interrupt" : "Stop", ...where(ctx) });
     reportInfo(ctx);
   });
 
