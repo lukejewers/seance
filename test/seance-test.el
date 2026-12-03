@@ -278,6 +278,9 @@ BUFFERS is a symbol, or a list of them.  The first buffer is named
         (should (eq (window-buffer below) second))
         (seance-list-display)
         (should (eq (window-buffer below) first))
+        ;; o does the same as C-o.
+        (should (eq (keymap-lookup seance-list-mode-map "o") #'seance-list-display))
+        (should (eq (keymap-lookup seance-list-mode-map "C-o") #'seance-list-display))
         (should (eq (window-buffer) (get-buffer seance-buffer-name)))
         (seance-control-quit)))
     (kill-buffer seance-buffer-name)))

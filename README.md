@@ -40,8 +40,8 @@ hides or shows the transcript.
 
 | Key   | Action                                              |
 |-------|-----------------------------------------------------|
-| `RET` | Visit the agent (also `o`)                          |
-| `C-o` | Show the agent, staying on the board                |
+| `RET` | Visit the agent                                     |
+| `o`   | Show the agent, staying on the board (also `C-o`)   |
 | `N`   | Move to the next blocked or finished agent          |
 | `a`   | Launch an agent in this agent's project             |
 | `t`   | Show the transcript                                 |

@@ -705,7 +705,7 @@ On the control screen, put back the windows it replaced."
   "v" #'seance-list-status
   "j" #'seance-list-dired
   "r" #'seance-list-rename
-  "o" #'seance-list-visit
+  "o" #'seance-list-display
   "C-o" #'seance-list-display
   "k" #'seance-list-kill
   "q" #'seance-list-quit)
