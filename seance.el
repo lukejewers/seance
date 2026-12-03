@@ -396,18 +396,34 @@ The value of `ghostel-annotation-function' in tracked buffers."
   (with-current-buffer board
     (when (derived-mode-p 'seance-list-mode)
       (seance--populate)
-      (tabulated-list-print t)
-      ;; hl-line moves its overlay only after a command, not a redraw.
-      (when hl-line-mode
-        (hl-line-highlight)))))
+      ;; From the board's window, if it is shown, so that the window's
+      ;; point stays on the same agent when another window is selected.
+      (save-selected-window
+        (when-let* ((window (get-buffer-window board t)))
+          (select-window window 'norecord))
+        (tabulated-list-print t)
+        ;; hl-line moves its overlay only after a command, not a redraw.
+        (when hl-line-mode
+          (hl-line-highlight))))))
+
+(defun seance--board ()
+  "Return the board buffer, set up and filled with the current agents."
+  (let ((board (get-buffer-create seance-buffer-name)))
+    (with-current-buffer board
+      ;; Every time, so the column layout matches this version of the code.
+      (seance-list-mode))
+    (seance--redraw-board board)
+    board))
 
 (defun seance--refresh ()
   "Redraw the board, fit its popup to the agents, and update mode lines."
   (when-let* ((board (get-buffer seance-buffer-name)))
     (seance--redraw-board board)
+    ;; Not the control screen's board, as resizing it would resize the
+    ;; agent's terminal below, and the agent would redraw its screen.
     (dolist (window (get-buffer-window-list board nil t))
       (when (window-parameter window 'seance-popup)
-        (seance--fit-popup window))))
+        (seance--fit-board window))))
   (force-mode-line-update t))
 
 (defvar seance--refresh-timer nil
@@ -427,9 +443,11 @@ alone, in case you have resized it."
     (cancel-timer seance--refresh-timer)
     (setq seance--refresh-timer nil)))
 
-(defun seance--fit-popup (window)
-  "Shrink or grow WINDOW to fit the board, up to half the frame."
-  (fit-window-to-buffer window (/ (frame-height (window-frame window)) 2)))
+(defun seance--fit-board (window &optional divisor)
+  "Shrink or grow WINDOW to fit the board, up to 1/DIVISOR of the frame.
+DIVISOR defaults to 2, for half the frame."
+  (fit-window-to-buffer window (/ (frame-height (window-frame window))
+                                  (or divisor 2))))
 
 (defconst seance--agent-display-action
   (append display-buffer--same-window-action '((category . comint)))
@@ -452,19 +470,49 @@ alone, in case you have resized it."
         (kill-buffer buffer))
       (seance--refresh))))
 
+(defun seance--control-target ()
+  "Return the agent window below the board, if this is the control screen."
+  (let ((window (window-parameter nil 'seance-control)))
+    (and (window-live-p window) window)))
+
 (defun seance-list-visit ()
-  "Switch to the agent on the current line."
+  "Switch to the agent on the current line.
+On the control screen, show it in the window below the board and
+select that window."
   (interactive)
-  (let ((agent (seance--list-agent)))
-    (when (window-parameter nil 'seance-popup)
-      (quit-window))
-    (pop-to-buffer (seance-agent-buffer agent) display-buffer--same-window-action)))
+  (let ((buffer (seance-agent-buffer (seance--list-agent))))
+    (if-let* ((target (seance--control-target)))
+        (progn
+          (set-window-buffer target buffer)
+          (select-window target))
+      (when (window-parameter nil 'seance-popup)
+        (quit-window))
+      (pop-to-buffer buffer display-buffer--same-window-action))))
+
+(defun seance-list-display ()
+  "Show the agent on the current line in another window, staying here.
+On the control screen, show it in the window below the board."
+  (interactive)
+  (let ((buffer (seance-agent-buffer (seance--list-agent))))
+    (if-let* ((target (seance--control-target)))
+        (set-window-buffer target buffer)
+      (display-buffer buffer '(nil (inhibit-same-window . t))))))
+
+(defun seance-list-quit ()
+  "Close the board.
+On the control screen, put back the windows it replaced."
+  (interactive)
+  (if (window-parameter nil 'seance-control)
+      (seance-control-quit)
+    (quit-window)))
 
 (defvar-keymap seance-list-mode-map
   :parent tabulated-list-mode-map
   "RET" #'seance-list-visit
   "o" #'seance-list-visit
-  "k" #'seance-list-kill)
+  "C-o" #'seance-list-display
+  "k" #'seance-list-kill
+  "q" #'seance-list-quit)
 
 (define-derived-mode seance-list-mode tabulated-list-mode "Seance"
   "Major mode for the agent board."
@@ -492,19 +540,78 @@ Visiting an agent closes the board and shows the agent in the window
 it was called from.  Customize `display-buffer-alist' to place the
 board elsewhere."
   (interactive)
-  (let ((board (get-buffer-create seance-buffer-name)))
-    (with-current-buffer board
-      ;; Every time, so the column layout matches this version of the code.
-      (seance-list-mode))
-    (seance--redraw-board board)
+  (let ((board (seance--board)))
     (let* ((windows (window-list nil 'no-minibuf))
            (window (display-buffer board '((display-buffer-reuse-window
                                             display-buffer-at-bottom)
-                                           (window-height . seance--fit-popup)))))
+                                           (window-height . seance--fit-board)))))
       (when window
         (unless (memq window windows)
           (set-window-parameter window 'seance-popup t))
         (select-window window)))))
+
+;;; Control screen
+
+(defun seance--control-board-window ()
+  "Return the control screen's board window in the selected frame, or nil."
+  (seq-find (lambda (window) (window-parameter window 'seance-control))
+            (window-list nil 'no-minibuf)))
+
+;;;###autoload
+(defun seance-control ()
+  "Fill the frame with the agent board above one agent's terminal.
+In the board, RET shows the agent on the current line in the window
+below and selects it, and C-o shows it there without leaving the
+board.  The agent shown first is the current buffer's, if it is an
+agent, or else the one most in need of attention.
+
+Called again, leave the control screen with `seance-control-quit'."
+  (interactive)
+  (if (seance--control-board-window)
+      (seance-control-quit)
+    (let ((agent (or (seance--buffer-agent) (car (seance--sorted-agents))))
+          (configuration (current-window-configuration))
+          (board (seance--board)))
+      ;; Side windows included; q brings them back.
+      (let ((ignore-window-parameters t))
+        (delete-other-windows))
+      ;; This window may have been the board's popup.
+      (set-window-parameter nil 'seance-popup nil)
+      (set-window-dedicated-p nil nil)
+      (let* ((agent-window (selected-window))
+             (board-window (split-window agent-window nil 'above)))
+        (set-window-buffer board-window board)
+        (set-window-parameter board-window 'seance-control agent-window)
+        (set-window-parameter board-window 'seance-control-configuration
+                              configuration)
+        (select-window board-window)
+        (goto-char (point-min))
+        (when agent
+          (set-window-buffer agent-window (seance-agent-buffer agent))
+          (while (not (or (eobp)
+                          (equal (tabulated-list-get-id) (seance-agent-id agent))))
+            (forward-line 1))
+          (when (eobp)
+            (goto-char (point-min))))
+        (when hl-line-mode
+          (hl-line-highlight))
+        (seance--fit-board board-window 3)))))
+
+(defun seance-control-quit ()
+  "Leave the control screen, putting back the windows it replaced.
+From the window below the board, keep what it shows: select it where
+those windows already show it, or else show it in the window that was
+selected."
+  (interactive)
+  (when-let* ((board (seance--control-board-window)))
+    (let ((keep (unless (eq board (selected-window))
+                  (window-buffer))))
+      (set-window-configuration
+       (window-parameter board 'seance-control-configuration))
+      (when keep
+        (if-let* ((window (get-buffer-window keep)))
+            (select-window window)
+          (switch-to-buffer keep nil t))))))
 
 ;;;###autoload
 (defun seance-next ()
@@ -1052,7 +1159,7 @@ Code's or Pi's Ctrl+G, show or hide the transcript above it."
 (defvar-keymap seance-command-map
   "a" #'seance-launch
   "b" #'seance-switch-to-agent
-  "l" #'seance
+  "l" #'seance-control
   "C-b" #'seance
   "n" #'seance-next
   "t" #'seance-transcript-toggle)

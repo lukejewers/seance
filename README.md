@@ -10,7 +10,16 @@ hooks and `emacsclient`; there is no server or multiplexer to run.
   used (`52k 26%`), directory and time in its current state. A blocked
   agent shows what it is waiting for in place of its title. The board pops
   up at the bottom of the frame; `RET` visits the agent in the window you
-  came from, `k` kills it and `q` closes the board.
+  came from, `C-o` shows it in another window, `k` kills it and `q`
+  closes the board.
+- `M-x seance-control` fills the frame with a control screen: the board
+  on top and one agent's terminal below it. In the board, `RET` shows the
+  agent on the current line below and moves you into it; `C-o` shows it
+  without leaving the board. Call `seance-control` again to put back the
+  windows you had: from the agent, with that agent in the window you
+  started from; from the board (or with `q` there), just as they were. It
+  starts on the current buffer's agent, or else the one most in need of
+  attention.
 - `M-x seance-launch` starts Claude Code or Pi in a new ghostel buffer at
   the current project's root. With a prefix argument, or outside a project,
   it asks for a project. The buffer is named `*claude: PROJECT*` (a second
@@ -116,8 +125,8 @@ compaction.
 |-------------|---------------------------|
 | `C-c a a`   | `seance-launch`           |
 | `C-c a b`   | `seance-switch-to-agent`  |
-| `C-c a l`   | `seance` (the board)      |
-| `C-c a C-b` | `seance` (alias)          |
+| `C-c a l`   | `seance-control`          |
+| `C-c a C-b` | `seance` (the board popup) |
 | `C-c a n`   | `seance-next`             |
 | `C-c a t`   | `seance-transcript-toggle` |
 

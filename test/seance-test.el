@@ -194,6 +194,82 @@
         (should (eq (window-buffer origin) terminal))))
     (kill-buffer seance-buffer-name)))
 
+(ert-deftest seance-test-control-shows-board-above-agent ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp")
+    (let ((other (generate-new-buffer "*seance-test-other*")))
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (switch-to-buffer other)
+            (split-window-right)
+            (seance-control)
+            (let ((board (selected-window))
+                  (below (window-in-direction 'below)))
+              (should (eq (current-buffer) (get-buffer seance-buffer-name)))
+              (should (= (length (window-list)) 2))
+              (should (eq (window-parameter board 'seance-control) below))
+              (should (eq (window-buffer below) terminal))
+              (should (< (window-height board) (window-height below)))
+              ;; Agent events leave its size alone, and so the agent's.
+              (with-selected-window board
+                (enlarge-window 3))
+              (let ((height (window-height below)))
+                (seance-test-report "1" 'hook_event_name "Stop")
+                (should (= (window-height below) height)))
+              (seance-list-visit)
+              (should (eq (selected-window) below))
+              ;; q in the board puts the windows back as they were.
+              (select-window board)
+              (seance-list-quit)
+              (should (= (length (window-list)) 2))
+              (should (eq (window-buffer (selected-window)) other))
+              (should-not (seance--control-board-window))
+              ;; So does calling it again from the board.
+              (seance-control)
+              (seance-control)
+              (should-not (seance--control-board-window))
+              (should (eq (window-buffer (selected-window)) other))
+              ;; Called again from the agent, it keeps the agent.
+              (let ((origin (selected-window)))
+                (seance-control)
+                (seance-list-visit)
+                (seance-control)
+                (should-not (seance--control-board-window))
+                (should (= (length (window-list)) 2))
+                (should (eq (selected-window) origin))
+                (should (eq (window-buffer origin) terminal)))))
+        (kill-buffer other)))
+    (kill-buffer seance-buffer-name)))
+
+(ert-deftest seance-test-control-shows-agent-on-request ()
+  (seance-test-with-terminal first
+    (let ((second (generate-new-buffer "*seance-test-2*")))
+      (unwind-protect
+          (progn
+            (with-current-buffer second
+              (setq seance--id "2"))
+            (seance-test-report "1" 'hook_event_name "Notification"
+                                    'notification_type "permission_prompt")
+            (seance-test-report "2" 'hook_event_name "UserPromptSubmit")
+            (save-window-excursion
+              (delete-other-windows)
+              (switch-to-buffer second)
+              (seance-control)
+              (let ((below (window-parameter nil 'seance-control)))
+                ;; Starts on the current buffer's agent, not the first row.
+                (should (equal (tabulated-list-get-id) "2"))
+                (should (eq (window-buffer below) second))
+                ;; Moving the cursor alone changes nothing below.
+                (goto-char (point-min))
+                (should (eq (window-buffer below) second))
+                (seance-list-display)
+                (should (eq (window-buffer below) first))
+                (should (eq (window-buffer) (get-buffer seance-buffer-name)))
+                (seance-control-quit))))
+        (kill-buffer second)))
+    (kill-buffer seance-buffer-name)))
+
 (ert-deftest seance-test-refresh-tick-keeps-popup-size ()
   (seance-test-with-terminal _terminal
     (seance-test-report "1" 'hook_event_name "UserPromptSubmit")
