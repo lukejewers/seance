@@ -377,7 +377,7 @@ session has a name, so this returns NAME or \"\"."
                            (and (boundp 'ghostel-title) ghostel-title)))))
 
 (defun seance--truncate (string)
-  "Return STRING cut to the width of the board's Title column."
+  "Return STRING cut to 40 columns, to keep a notification short."
   (truncate-string-to-width string 40 nil nil t))
 
 (defun seance--agent-summary (agent)
@@ -404,6 +404,17 @@ The value of `ghostel-annotation-function' in tracked buffers."
                                  (and (numberp percent) (format "%d%%" (round percent)))))
                  " ")))
 
+(defconst seance--directory-width 20
+  "Width of the board's Directory column.")
+
+(defun seance--truncate-left (string width)
+  "Return STRING cut from the left to WIDTH columns, marked with \"…\".
+For a directory, the end of the path says most."
+  (let ((length (string-width string)))
+    (if (<= length width)
+        string
+      (concat "…" (truncate-string-to-width string length (- length (1- width)))))))
+
 (defun seance--entry (agent)
   "Return the `tabulated-list-entries' entry for AGENT."
   (list (seance-agent-id agent)
@@ -411,10 +422,10 @@ The value of `ghostel-annotation-function' in tracked buffers."
                 (buffer-name (seance-agent-buffer agent))
                 (or (seance-agent-model agent) "")
                 (seance--format-context agent)
-                (seance--agent-cwd-label agent)
+                (seance--truncate-left (seance--agent-cwd-label agent)
+                                       seance--directory-width)
                 (seance--format-age (- (float-time) (seance-agent-changed agent)))
-                (seance--truncate (seance--agent-title agent))
-                (or (seance-agent-message agent) ""))))
+                (seance--agent-summary agent))))
 
 (defun seance--populate ()
   "Fill `tabulated-list-entries' with the current agents."
@@ -701,14 +712,13 @@ On the control screen, put back the windows it replaced."
 
 (define-derived-mode seance-list-mode tabulated-list-mode "Seance"
   "Major mode for the agent board."
-  (setq tabulated-list-format [("Status" 8 nil)
-                               ("Buffer" 24 nil)
-                               ("Model" 14 nil)
-                               ("Context" 9 nil)
-                               ("Directory" 32 nil)
-                               ("Since" 6 nil)
-                               ("Title" 40 nil)
-                               ("Message" 0 nil)])
+  (setq tabulated-list-format `[("Status" 8 nil)
+                                ("Buffer" 32 nil)
+                                ("Model" 14 nil)
+                                ("Context" 9 nil)
+                                ("Directory" ,seance--directory-width nil)
+                                ("Since" 6 nil)
+                                ("Title" 0 nil)])
   (setq tabulated-list-padding 1)
   (hl-line-mode 1)
   (add-hook 'tabulated-list-revert-hook #'seance--populate nil t)

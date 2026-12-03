@@ -174,6 +174,12 @@ BUFFERS is a symbol, or a list of them.  The first buffer is named
           (should (equal (seance--mode-line) " [2 blocked, 1 done]")))
       (mapc #'kill-buffer (list done old-blocked new-blocked)))))
 
+(ert-deftest seance-test-truncate-left ()
+  (should (equal (seance--truncate-left "~/src/api/" 20) "~/src/api/"))
+  (let ((cut (seance--truncate-left "~/work/clients/acme/src/api/" 20)))
+    (should (equal cut "…ients/acme/src/api/"))
+    (should (= (string-width cut) 20))))
+
 (ert-deftest seance-test-board-lists-agents ()
   (seance-test-with-terminal terminal
     (seance-test-report "1" 'hook_event_name "Notification"
@@ -387,7 +393,7 @@ BUFFERS is a symbol, or a list of them.  The first buffer is named
           (should (< (window-height) height)))))
     (kill-buffer seance-buffer-name)))
 
-(ert-deftest seance-test-board-shows-title-and-blocked-message ()
+(ert-deftest seance-test-board-shows-blocked-message-as-title ()
   (seance-test-with-terminal terminal
     (seance-test-report "1" 'hook_event_name "Notification"
                             'notification_type "permission_prompt"
@@ -396,8 +402,13 @@ BUFFERS is a symbol, or a list of them.  The first buffer is named
       (setq-local ghostel-title "✳ Fix login bug"))
     (save-window-excursion
       (seance)
+      ;; Blocked, it shows what it is waiting for in place of its title.
       (should (string-match-p "Needs approval" (buffer-string)))
-      (should (string-match-p "Fix login bug" (buffer-string))))
+      (should-not (string-match-p "Fix login bug" (buffer-string)))
+      (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp")
+      (with-current-buffer seance-buffer-name
+        (should-not (string-match-p "Needs approval" (buffer-string)))
+        (should (string-match-p "Fix login bug" (buffer-string)))))
     (kill-buffer seance-buffer-name)))
 
 (ert-deftest seance-test-board-kills-agent ()
