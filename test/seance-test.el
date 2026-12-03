@@ -17,20 +17,32 @@
   (expand-file-name "../bin/seance-statusline"
                     (file-name-directory (or load-file-name buffer-file-name))))
 
-(defmacro seance-test-with-terminal (buffer &rest body)
-  "Run BODY with BUFFER bound to a fresh terminal buffer tagged \"1\"."
+(defmacro seance-test-with-terminal (buffers &rest body)
+  "Run BODY with BUFFERS bound to fresh terminal buffers.
+BUFFERS is a symbol, or a list of them.  The first buffer is named
+\"*seance-test*\" and tagged \"1\"; the Nth after it is named
+\"*seance-test-N*\" and tagged N."
   (declare (indent 1))
-  (let ((buf (make-symbol "buf")))
+  (let* ((buffers (if (listp buffers) buffers (list buffers)))
+         (bufs (mapcar (lambda (_) (make-symbol "buf")) buffers)))
     `(let* ((seance--agents (make-hash-table :test #'equal))
             (seance-notify-function #'ignore)
-            (,buf (generate-new-buffer "*seance-test*"))
-            (,buffer ,buf))
+            ,@(seq-map-indexed
+               (lambda (buf i)
+                 `(,buf (generate-new-buffer
+                         ,(if (= i 0) "*seance-test*"
+                            (format "*seance-test-%d*" (1+ i))))))
+               bufs)
+            ,@(cl-mapcar #'list buffers bufs))
        (unwind-protect
            (progn
-             (with-current-buffer ,buf
-               (setq seance--id "1"))
+             ,@(seq-map-indexed
+                (lambda (buf i)
+                  `(with-current-buffer ,buf
+                     (setq seance--id ,(number-to-string (1+ i)))))
+                bufs)
              ,@body)
-         (kill-buffer ,buf)))))
+         (mapc #'kill-buffer (list ,@bufs))))))
 
 (defun seance-test-report (id &rest fields)
   "Report a hook event with FIELDS, a plist of symbol keys, for ID."
@@ -243,32 +255,128 @@
     (kill-buffer seance-buffer-name)))
 
 (ert-deftest seance-test-control-shows-agent-on-request ()
-  (seance-test-with-terminal first
-    (let ((second (generate-new-buffer "*seance-test-2*")))
+  (seance-test-with-terminal (first second)
+    (seance-test-report "1" 'hook_event_name "Notification"
+                            'notification_type "permission_prompt")
+    (seance-test-report "2" 'hook_event_name "UserPromptSubmit")
+    (save-window-excursion
+      (delete-other-windows)
+      (switch-to-buffer second)
+      (seance-control)
+      (let ((below (window-parameter nil 'seance-control)))
+        ;; Starts on the current buffer's agent, not the first row.
+        (should (equal (tabulated-list-get-id) "2"))
+        (should (eq (window-buffer below) second))
+        ;; Moving the cursor alone changes nothing below.
+        (goto-char (point-min))
+        (should (eq (window-buffer below) second))
+        (seance-list-display)
+        (should (eq (window-buffer below) first))
+        (should (eq (window-buffer) (get-buffer seance-buffer-name)))
+        (seance-control-quit)))
+    (kill-buffer seance-buffer-name)))
+
+(ert-deftest seance-test-board-next-attention ()
+  (seance-test-with-terminal (first _second _third)
+    ;; Sorted: 1 blocked, 3 done, 2 working.
+    (seance-test-report "1" 'hook_event_name "Notification"
+                            'notification_type "permission_prompt")
+    (seance-test-report "2" 'hook_event_name "UserPromptSubmit")
+    (seance-test-report "3" 'hook_event_name "Stop")
+    (save-window-excursion
+      (delete-other-windows)
+      (switch-to-buffer first)
+      (seance-control)
+      (let ((below (window-parameter nil 'seance-control)))
+        ;; Skips to agents needing attention, wrapping around, and
+        ;; leaves the window below alone.
+        (seance-list-next-attention)
+        (should (equal (tabulated-list-get-id) "3"))
+        (seance-list-next-attention)
+        (should (equal (tabulated-list-get-id) "1"))
+        (forward-line 2)
+        (seance-list-next-attention)
+        (should (equal (tabulated-list-get-id) "1"))
+        (should (eq (window-buffer below) first))
+        (seance-control-quit)))
+    (kill-buffer seance-buffer-name)))
+
+(ert-deftest seance-test-board-status-opens-directory-below ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit"
+                            'cwd temporary-file-directory)
+    (let ((opened nil))
+      (cl-letf (((symbol-function 'dired)
+                 (lambda (directory) (setq opened (list 'dired directory
+                                                        (selected-window)))))
+                ((symbol-function 'magit-toplevel) (lambda (&rest _) nil)))
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer terminal)
+          (seance-control)
+          (let ((below (window-parameter nil 'seance-control)))
+            (seance-list-status)
+            (should (equal opened (list 'dired
+                                        (file-name-as-directory
+                                         temporary-file-directory)
+                                        below)))
+            ;; j opens Dired there whether or not it is in Git.
+            (select-window (window-in-direction 'above))
+            (setq opened nil)
+            (cl-letf (((symbol-function 'magit-toplevel) (lambda (&rest _) "/repo/")))
+              (seance-list-dired))
+            (should (equal opened (list 'dired
+                                        (file-name-as-directory
+                                         temporary-file-directory)
+                                        below)))
+            (seance-control-quit)))
+        (cl-letf (((symbol-function 'magit-toplevel) (lambda (&rest _) "/repo/"))
+                  ((symbol-function 'magit-status-setup-buffer)
+                   (lambda (directory)
+                     (setq opened (list 'magit directory
+                                        display-buffer-overriding-action))))
+                  ((symbol-function 'require) (lambda (&rest _) t)))
+          (save-window-excursion
+            (seance)
+            (seance-list-status)
+            ;; In the window the board was called from, not another.
+            (should (equal opened (list 'magit (file-name-as-directory
+                                                temporary-file-directory)
+                                        '(display-buffer-same-window))))))))
+    (kill-buffer seance-buffer-name)))
+
+(ert-deftest seance-test-board-renames-agent ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit")
+    (with-current-buffer terminal
+      (rename-buffer "*pi: project*<2>" t))
+    (seance-list-rename terminal " tests ")
+    (should (equal (buffer-name terminal) "*pi: project (tests)*"))
+    (seance-list-rename terminal "other")
+    (should (equal (buffer-name terminal) "*pi: project (other)*"))
+    (seance-list-rename terminal "")
+    (should (equal (buffer-name terminal) "*pi: project*"))
+    ;; Its transcript buffer follows.
+    (let ((transcript (seance--transcript-buffer terminal)))
       (unwind-protect
           (progn
-            (with-current-buffer second
-              (setq seance--id "2"))
-            (seance-test-report "1" 'hook_event_name "Notification"
-                                    'notification_type "permission_prompt")
-            (seance-test-report "2" 'hook_event_name "UserPromptSubmit")
-            (save-window-excursion
-              (delete-other-windows)
-              (switch-to-buffer second)
-              (seance-control)
-              (let ((below (window-parameter nil 'seance-control)))
-                ;; Starts on the current buffer's agent, not the first row.
-                (should (equal (tabulated-list-get-id) "2"))
-                (should (eq (window-buffer below) second))
-                ;; Moving the cursor alone changes nothing below.
-                (goto-char (point-min))
-                (should (eq (window-buffer below) second))
-                (seance-list-display)
-                (should (eq (window-buffer below) first))
-                (should (eq (window-buffer) (get-buffer seance-buffer-name)))
-                (seance-control-quit))))
-        (kill-buffer second)))
-    (kill-buffer seance-buffer-name)))
+            (seance-list-rename terminal "x")
+            (should (eq (seance--transcript-buffer terminal) transcript))
+            (should (equal (buffer-name transcript) "*pi: project (x) transcript*")))
+        (kill-buffer transcript)))
+    ;; Interactively, it offers the current name.
+    (seance-list-rename terminal "tests")
+    (seance)
+    (unwind-protect
+        (progn
+          (goto-char (point-min))
+          (cl-letf (((symbol-function 'read-string)
+                     (lambda (_prompt initial) (concat initial "-2"))))
+            (call-interactively #'seance-list-rename))
+          (should (equal (buffer-name terminal) "*pi: project (tests-2)*"))
+          (should (string-match-p "pi: project (tests-2)" (buffer-string))))
+      (quit-window)
+      (kill-buffer seance-buffer-name))))
 
 (ert-deftest seance-test-refresh-tick-keeps-popup-size ()
   (seance-test-with-terminal _terminal
@@ -734,6 +842,54 @@ Return the output of each run and the forms passed to emacsclient."
               (should (equal calls `((,buffer "claude" ("--verbose") "/tmp/project/")))))
           (kill-buffer buffer))))))
 
+;; C-c a a from the control screen's board.
+(ert-deftest seance-test-launch-from-control-board-uses-window-below ()
+  (let ((seance-agent-commands '(("pi" "pi")))
+        (seance-load-integrations nil))
+    (seance-test-with-fake-ghostel _calls
+      (save-window-excursion
+        (delete-other-windows)
+        (seance-control)
+        (let* ((board (selected-window))
+               (below (window-parameter board 'seance-control))
+               (buffer (seance-launch "pi" "/tmp/project")))
+          (unwind-protect
+              (progn
+                (should (eq (window-buffer board) (get-buffer seance-buffer-name)))
+                (should (eq (window-buffer below) buffer))
+                (should (eq (selected-window) below)))
+            (kill-buffer buffer)
+            (seance-control-quit)))))
+    (kill-buffer seance-buffer-name)))
+
+(ert-deftest seance-test-board-launches-in-line-project ()
+  (let ((seance-agent-commands '(("pi" "pi")))
+        (seance-load-integrations nil))
+    (seance-test-with-terminal terminal
+      (with-current-buffer terminal
+        (setq default-directory "/tmp/line-project/"))
+      (seance-test-report "1" 'hook_event_name "UserPromptSubmit")
+      (seance-test-with-fake-ghostel calls
+        (cl-letf (((symbol-function 'seance--read-agent) (lambda () "pi"))
+                  ((symbol-function 'project-current) (lambda (&rest _) nil))
+                  ((symbol-function 'project-prompt-project-dir)
+                   (lambda () default-directory)))
+          (save-window-excursion
+            (delete-other-windows)
+            (switch-to-buffer terminal)
+            (seance-control)
+            (let* ((board (selected-window))
+                   (below (window-parameter board 'seance-control)))
+              (seance-list-launch)
+              (let ((buffer (window-buffer below)))
+                (unwind-protect
+                    (progn
+                      (should (eq (selected-window) below))
+                      (should (equal (nth 3 (car calls)) "/tmp/line-project/")))
+                  (kill-buffer buffer)
+                  (seance-control-quit)))))))
+      (kill-buffer seance-buffer-name))))
+
 (ert-deftest seance-test-launch-names-buffer ()
   (let ((seance-agent-commands '(("pi" "pi")))
         (seance-load-integrations nil))
@@ -1067,6 +1223,33 @@ Again
 
 ")))
       (delete-file file))))
+
+(ert-deftest seance-test-board-shows-transcript-below ()
+  (seance-test-with-transcript file
+    (seance-test-with-terminal terminal
+      (let ((seance-transcript-major-mode 'text-mode))
+        (seance-test-report "1" 'hook_event_name "SessionStart" 'transcript_path file)
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer terminal)
+          (seance-control)
+          (let ((board (selected-window))
+                (below (window-parameter nil 'seance-control)))
+            (seance-list-transcript)
+            (unwind-protect
+                (progn
+                  (should (eq (selected-window) below))
+                  (should (equal (buffer-name (window-buffer below))
+                                 "*seance-test transcript*"))
+                  (should (eq (current-buffer) (window-buffer below)))
+                  (should (= (window-point below) (point-max)))
+                  (should (eq (window-buffer board) (get-buffer seance-buffer-name)))
+                  ;; Toggling goes back to the agent, still below.
+                  (seance-transcript-toggle)
+                  (should (eq (window-buffer below) terminal)))
+              (kill-buffer "*seance-test transcript*")
+              (seance-control-quit))))))
+    (kill-buffer seance-buffer-name)))
 
 (ert-deftest seance-test-transcript-toggle ()
   (seance-test-with-transcript file

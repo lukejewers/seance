@@ -30,6 +30,8 @@
 (declare-function ghostel-mode "ghostel")
 (declare-function ghostel-exec "ghostel" (buffer program &optional args identity))
 (declare-function ghostel--on-user-input "ghostel")
+(declare-function magit-toplevel "magit-git" (&optional directory))
+(declare-function magit-status-setup-buffer "magit-status" (&optional directory))
 
 (defgroup seance nil
   "Status board for AI agents running in ghostel."
@@ -453,12 +455,32 @@ DIVISOR defaults to 2, for half the frame."
   (append display-buffer--same-window-action '((category . comint)))
   "How `seance-launch' and `seance-switch-to-agent' show an agent.")
 
+(defun seance--line-agent ()
+  "Return the live agent on the current line of the board, or nil."
+  (when-let* ((agent (gethash (tabulated-list-get-id) seance--agents))
+              ((buffer-live-p (seance-agent-buffer agent))))
+    agent))
+
+(defun seance--agent-lines (pred)
+  "Return the starts of the board's lines whose agent satisfies PRED, in order."
+  (let ((lines nil))
+    (save-excursion
+      (goto-char (point-min))
+      (while (not (eobp))
+        (when-let* ((agent (seance--line-agent))
+                    ((funcall pred agent)))
+          (push (point) lines))
+        (forward-line 1)))
+    (nreverse lines)))
+
+(defun seance--needs-attention-p (agent)
+  "Return non-nil if AGENT is blocked or has finished."
+  (memq (seance-agent-status agent) '(blocked done)))
+
 (defun seance--list-agent ()
   "Return the live agent on the current line of the board."
-  (let ((agent (gethash (tabulated-list-get-id) seance--agents)))
-    (unless (and agent (buffer-live-p (seance-agent-buffer agent)))
-      (user-error "No agent on this line"))
-    agent))
+  (or (seance--line-agent)
+      (user-error "No agent on this line")))
 
 (defun seance-list-kill ()
   "Kill the agent on the current line, after confirming."
@@ -475,19 +497,133 @@ DIVISOR defaults to 2, for half the frame."
   (let ((window (window-parameter nil 'seance-control)))
     (and (window-live-p window) window)))
 
+(defun seance--leave-board ()
+  "Select the window that things picked from the board should show in.
+From the control screen's board, select the window below it and return
+non-nil.  From the board popup, close it, going back to the window it
+was called from.  Elsewhere, do nothing."
+  (if-let* ((target (seance--control-target)))
+      (progn (select-window target) t)
+    (when (window-parameter nil 'seance-popup)
+      (quit-window))
+    nil))
+
+(defun seance--show-agent (buffer &optional action)
+  "Show agent BUFFER and select its window, never in the board's window.
+From the control screen's board, show it in the window below the
+board.  From the board popup, close the popup first.  Otherwise, or
+after closing the popup, call `pop-to-buffer' with ACTION."
+  (if (seance--leave-board)
+      (progn
+        (set-window-buffer nil buffer)
+        ;; As `pop-to-buffer' would, so callers can go on in BUFFER.
+        (set-buffer buffer))
+    (pop-to-buffer buffer action)))
+
+(defun seance-list-next-attention ()
+  "Move to the next agent that is blocked or done, wrapping around."
+  (interactive)
+  (let ((lines (seance--agent-lines #'seance--needs-attention-p)))
+    (if (not lines)
+        (message "No agents need attention")
+      (goto-char (or (seq-find (lambda (pos) (> pos (line-end-position))) lines)
+                     (car lines))))))
+
+(defun seance-list-transcript ()
+  "Show the transcript of the agent on the current line, at its end.
+On the control screen, show it in the window below the board.  In the
+transcript, \\[seance-transcript-toggle] goes to the agent."
+  (interactive)
+  (let ((buffer (seance--open-transcript
+                 (seance-agent-buffer (seance--list-agent)))))
+    (seance--show-agent buffer display-buffer--same-window-action)
+    ;; After display, which may restore the window's old point.
+    (goto-char (point-max))))
+
+(defun seance--agent-directory (agent)
+  "Return AGENT's working directory, or else where it was launched."
+  (or (seance-agent-cwd agent)
+      (buffer-local-value 'default-directory (seance-agent-buffer agent))))
+
+(defun seance--open-in-agent-directory (open)
+  "Call OPEN with the current line's agent's directory, off the board.
+On the control screen, what OPEN shows goes in the window below the
+board; from the popup, in the window the board was called from."
+  (let ((directory (file-name-as-directory
+                    (seance--agent-directory (seance--list-agent)))))
+    (seance--leave-board)
+    ;; Here, like RET, though from a terminal Magit uses another window,
+    ;; which on the control screen is the board.
+    (let ((display-buffer-overriding-action '(display-buffer-same-window)))
+      (funcall open directory))))
+
+(defun seance-list-status ()
+  "Show the version control status of the current line's agent's directory.
+That is Magit's status buffer when Magit is installed and the directory
+is in a Git repository, and otherwise Dired.  On the control screen,
+show it in the window below the board."
+  (interactive)
+  (seance--open-in-agent-directory
+   (lambda (directory)
+     (if (and (require 'magit nil t)
+              (magit-toplevel directory))
+         (magit-status-setup-buffer directory)
+       (dired directory)))))
+
+(defun seance-list-dired ()
+  "Show the current line's agent's directory in Dired.
+On the control screen, show it in the window below the board."
+  (interactive)
+  (seance--open-in-agent-directory #'dired))
+
+(defconst seance--buffer-name-regexp
+  "\\`\\*\\(.+?\\)\\(?: (\\(.*\\))\\)?\\*\\(?:<[0-9]+>\\)?\\'"
+  "Matches an agent buffer's name, \"*AGENT: PROJECT (NAME)*\".
+Group 1 is \"AGENT: PROJECT\" and group 2 is NAME, if it has one.")
+
+(defun seance--agent-buffer-name (base name)
+  "Return the buffer name for an agent with BASE \"AGENT: PROJECT\" and NAME.
+NAME is left out when it is nil or blank."
+  (let ((name (and name (string-trim name))))
+    (if (and name (not (string-empty-p name)))
+        (format "*%s (%s)*" base name)
+      (format "*%s*" base))))
+
+(defun seance--split-agent-buffer-name (buffer)
+  "Return (BASE . NAME) from agent BUFFER's name, the reverse of
+`seance--agent-buffer-name'.  NAME is nil if it has none."
+  (let ((old (buffer-name buffer)))
+    (if (string-match seance--buffer-name-regexp old)
+        (cons (match-string 1 old) (match-string 2 old))
+      (cons (string-trim old "\\*" "\\*") nil))))
+
+(defun seance-list-rename (buffer name)
+  "Give agent BUFFER the name NAME, as `seance-launch' would have.
+A blank NAME takes the name off.  Interactively, rename the agent on
+the current line."
+  (interactive
+   (let ((buffer (seance-agent-buffer (seance--list-agent))))
+     (list buffer
+           (read-string "Name (empty for none): "
+                        (cdr (seance--split-agent-buffer-name buffer))))))
+  (let ((transcript (get-buffer (seance--transcript-buffer-name buffer))))
+    (with-current-buffer buffer
+      (rename-buffer (seance--agent-buffer-name
+                      (car (seance--split-agent-buffer-name buffer)) name)
+                     t))
+    ;; Keep the transcript's name in step, or `t' would make another.
+    (when transcript
+      (with-current-buffer transcript
+        (rename-buffer (seance--transcript-buffer-name buffer) t))))
+  (seance--refresh))
+
 (defun seance-list-visit ()
   "Switch to the agent on the current line.
 On the control screen, show it in the window below the board and
 select that window."
   (interactive)
-  (let ((buffer (seance-agent-buffer (seance--list-agent))))
-    (if-let* ((target (seance--control-target)))
-        (progn
-          (set-window-buffer target buffer)
-          (select-window target))
-      (when (window-parameter nil 'seance-popup)
-        (quit-window))
-      (pop-to-buffer buffer display-buffer--same-window-action))))
+  (seance--show-agent (seance-agent-buffer (seance--list-agent))
+                      display-buffer--same-window-action))
 
 (defun seance-list-display ()
   "Show the agent on the current line in another window, staying here.
@@ -498,17 +634,35 @@ On the control screen, show it in the window below the board."
         (set-window-buffer target buffer)
       (display-buffer buffer '(nil (inhibit-same-window . t))))))
 
+(defun seance-list-launch ()
+  "Launch a new agent, like `seance-launch'.
+The project defaults to that of the agent on the current line.  On the
+control screen, the new agent shows in the window below the board."
+  (interactive)
+  (let* ((agent (seance--line-agent))
+         (default-directory (if agent
+                                (buffer-local-value 'default-directory
+                                                    (seance-agent-buffer agent))
+                              default-directory)))
+    (call-interactively #'seance-launch)))
+
 (defun seance-list-quit ()
   "Close the board.
 On the control screen, put back the windows it replaced."
   (interactive)
-  (if (window-parameter nil 'seance-control)
+  (if (seance--control-target)
       (seance-control-quit)
     (quit-window)))
 
 (defvar-keymap seance-list-mode-map
   :parent tabulated-list-mode-map
   "RET" #'seance-list-visit
+  "a" #'seance-list-launch
+  "N" #'seance-list-next-attention
+  "t" #'seance-list-transcript
+  "v" #'seance-list-status
+  "j" #'seance-list-dired
+  "r" #'seance-list-rename
   "o" #'seance-list-visit
   "C-o" #'seance-list-display
   "k" #'seance-list-kill
@@ -588,11 +742,9 @@ Called again, leave the control screen with `seance-control-quit'."
         (goto-char (point-min))
         (when agent
           (set-window-buffer agent-window (seance-agent-buffer agent))
-          (while (not (or (eobp)
-                          (equal (tabulated-list-get-id) (seance-agent-id agent))))
-            (forward-line 1))
-          (when (eobp)
-            (goto-char (point-min))))
+          (when-let* ((line (car (seance--agent-lines
+                                  (lambda (other) (eq other agent))))))
+            (goto-char line)))
         (when hl-line-mode
           (hl-line-highlight))
         (seance--fit-board board-window 3)))))
@@ -619,10 +771,10 @@ selected."
 Blocked agents come before agents that have finished."
   (interactive)
   (if-let* ((agent (seq-find (lambda (agent)
-                               (and (memq (seance-agent-status agent) '(blocked done))
+                               (and (seance--needs-attention-p agent)
                                     (not (eq (seance-agent-buffer agent) (current-buffer)))))
                              (seance--sorted-agents))))
-      (pop-to-buffer (seance-agent-buffer agent))
+      (seance--show-agent (seance-agent-buffer agent))
     (message "No agents need attention")))
 
 (defun seance--read-json-file (file)
@@ -724,11 +876,9 @@ Returns the new buffer."
                       (user-error "Unknown agent: %s" agent)))
          (directory (file-name-as-directory (expand-file-name directory)))
          (project (file-name-nondirectory (directory-file-name directory)))
-         (name (and name (string-trim name)))
          (buffer (generate-new-buffer
-                  (if (and name (not (string-empty-p name)))
-                      (format "*%s: %s (%s)*" agent project name)
-                    (format "*%s: %s*" agent project)))))
+                  (seance--agent-buffer-name (format "%s: %s" agent project)
+                                             name))))
     (with-current-buffer buffer
       (setq default-directory directory)
       ;; Before display, so `display-buffer-alist' rules can match the mode.
@@ -736,7 +886,7 @@ Returns the new buffer."
       ;; Keep the name fixed, whatever the user's ghostel setting.
       (setq-local ghostel-buffer-name-function nil))
     ;; Display first, so the terminal is sized to its window.
-    (pop-to-buffer buffer seance--agent-display-action)
+    (seance--show-agent buffer seance--agent-display-action)
     (condition-case err
         (ghostel-exec buffer (car command)
                       (append (and seance-load-integrations
@@ -810,7 +960,7 @@ one that is not the current buffer."
 Interactively, choose from the tracked agents, the ones most in need of
 attention first."
   (interactive (list (seance--read-agent-buffer "Agent")))
-  (pop-to-buffer buffer seance--agent-display-action))
+  (seance--show-agent buffer seance--agent-display-action))
 
 ;;; Transcripts
 
@@ -1028,11 +1178,26 @@ Signal a `user-error' if it is not an agent or has none yet."
         (erase-buffer)
         (seance--insert-transcript (car transcript) (cdr transcript))))))
 
+(defun seance--live-source (source)
+  "Return agent buffer SOURCE, or signal a `user-error' if it was killed."
+  (unless (buffer-live-p source)
+    (user-error "The agent's buffer has been killed"))
+  source)
+
+(defun seance--open-transcript (source)
+  "Return the transcript buffer of agent buffer SOURCE, freshly read."
+  (seance--transcript-file source)
+  (let ((buffer (seance--transcript-buffer source)))
+    (seance--render-transcript buffer source)
+    buffer))
+
+(defun seance--transcript-buffer-name (source)
+  "Return the name of the transcript buffer for agent buffer SOURCE."
+  (format "*%s transcript*" (string-trim (buffer-name source) "\\*" "\\*")))
+
 (defun seance--transcript-buffer (source)
   "Return the transcript buffer for agent buffer SOURCE, creating it."
-  (let ((buffer (get-buffer-create
-                 (format "*%s transcript*"
-                         (string-trim (buffer-name source) "\\*" "\\*")))))
+  (let ((buffer (get-buffer-create (seance--transcript-buffer-name source))))
     (with-current-buffer buffer
       (unless (eq major-mode seance-transcript-major-mode)
         (funcall seance-transcript-major-mode))
@@ -1045,12 +1210,10 @@ Signal a `user-error' if it is not an agent or has none yet."
   "Reread the conversation into this transcript buffer.
 Point stays where it was, or at the end if it was there."
   (interactive)
-  (let ((source seance--transcript-source)
-        (at-end (eobp))
+  (let ((at-end (eobp))
         (pos (point)))
-    (unless (buffer-live-p source)
-      (user-error "The agent's buffer has been killed"))
-    (seance--render-transcript (current-buffer) source)
+    (seance--render-transcript (current-buffer)
+                               (seance--live-source seance--transcript-source))
     (goto-char (if at-end (point-max) (min pos (point-max))))))
 
 ;;; The transcript beside the agent's prompt editor
@@ -1085,17 +1248,12 @@ is still selected and still shows the agent."
 
 (defun seance--show-prompt-transcript ()
   "Show the agent's transcript above this prompt buffer, at its end."
-  (let* ((source seance--prompt-source)
-         (buffer (progn (unless (buffer-live-p source)
-                          (user-error "The agent's buffer has been killed"))
-                        (seance--transcript-file source)
-                        (seance--transcript-buffer source)))
-         (window (progn
-                   (seance--render-transcript buffer source)
-                   (display-buffer buffer `((display-buffer-in-direction)
-                                            (direction . above)
-                                            (window . ,(selected-window))
-                                            (window-height . 0.6))))))
+  (let* ((buffer (seance--open-transcript
+                  (seance--live-source seance--prompt-source)))
+         (window (display-buffer buffer `((display-buffer-in-direction)
+                                          (direction . above)
+                                          (window . ,(selected-window))
+                                          (window-height . 0.6)))))
     (when window
       (setq seance--prompt-transcript-window window)
       (set-window-parameter window 'seance-beside-prompt t)
@@ -1143,15 +1301,10 @@ Code's or Pi's Ctrl+G, show or hide the transcript above it."
     (set-window-parameter nil 'seance-beside-prompt nil)
     (quit-restore-window nil 'bury))
    (seance-transcript-mode
-    (let ((source seance--transcript-source))
-      (unless (buffer-live-p source)
-        (user-error "The agent's buffer has been killed"))
-      (pop-to-buffer source display-buffer--same-window-action)))
+    (pop-to-buffer (seance--live-source seance--transcript-source)
+                   display-buffer--same-window-action))
    (t
-    (let* ((source (current-buffer))
-           (buffer (progn (seance--transcript-file source)
-                          (seance--transcript-buffer source))))
-      (seance--render-transcript buffer source)
+    (let ((buffer (seance--open-transcript (current-buffer))))
       (pop-to-buffer buffer display-buffer--same-window-action)
       ;; After display, which may restore this window's old point.
       (goto-char (point-max))))))

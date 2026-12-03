@@ -11,11 +11,16 @@ hooks and `emacsclient`; there is no server or multiplexer to run.
   agent shows what it is waiting for in place of its title. The board pops
   up at the bottom of the frame; `RET` visits the agent in the window you
   came from, `C-o` shows it in another window, `k` kills it and `q`
-  closes the board.
+  closes the board. Also in the board: `a` launches a new agent in the
+  current line's project, `N` moves to the next agent that is blocked or
+  done, `t` shows the agent's transcript, `v` shows its directory in
+  Magit (or Dired outside Git), `j` shows it in Dired, and `r` names or
+  renames it.
 - `M-x seance-control` fills the frame with a control screen: the board
   on top and one agent's terminal below it. In the board, `RET` shows the
   agent on the current line below and moves you into it; `C-o` shows it
-  without leaving the board. Call `seance-control` again to put back the
+  without leaving the board. `a`, `t`, `v` and `j` show what they open
+  below the board too. Call `seance-control` again to put back the
   windows you had: from the agent, with that agent in the window you
   started from; from the board (or with `q` there), just as they were. It
   starts on the current buffer's agent, or else the one most in need of
