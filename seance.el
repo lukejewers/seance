@@ -272,9 +272,22 @@ its prompt.  The agent's next hook event overrides either guess."
   "Return the face for STATUS."
   (intern (format "seance-%s" status)))
 
-(defun seance--status-label (status)
-  "Return STATUS as a propertized string."
-  (propertize (symbol-name status) 'face (seance--status-face status)))
+(defun seance--status-label (agent)
+  "Return AGENT's status as a propertized string."
+  (let ((status (seance-agent-status agent)))
+    (propertize (symbol-name status) 'face (seance--status-face status))))
+
+(defun seance--agent-live-p (agent)
+  "Return non-nil if AGENT's buffer has not been killed."
+  (buffer-live-p (seance-agent-buffer agent)))
+
+(defun seance--agent-launch-directory (agent)
+  "Return the directory AGENT was launched in."
+  (buffer-local-value 'default-directory (seance-agent-buffer agent)))
+
+(defun seance--agent-cwd-label (agent)
+  "Return AGENT's working directory for display, or the empty string."
+  (abbreviate-file-name (or (seance-agent-cwd agent) "")))
 
 (defconst seance--generic-titles '("Claude Code" "pi")
   "Terminal titles that say nothing about what the agent is doing.")
@@ -287,7 +300,7 @@ its prompt.  The agent's next hook event overrides either guess."
              (if (or (string-empty-p title) (member title seance--generic-titles))
                  ""
                (format " (%s)" (seance--truncate title))))
-           (seance--status-label (seance-agent-status agent))
+           (seance--status-label agent)
            (if-let* ((text (seance-agent-message agent)))
                (concat " - " text)
              "")))
@@ -302,7 +315,7 @@ its prompt.  The agent's next hook event overrides either guess."
 
 (defun seance--sorted-agents ()
   "Return agents with live buffers, most in need of attention first."
-  (sort (seq-filter (lambda (agent) (buffer-live-p (seance-agent-buffer agent)))
+  (sort (seq-filter #'seance--agent-live-p
                     (hash-table-values seance--agents))
         #'seance--agent<))
 
@@ -312,7 +325,7 @@ This runs on every mode-line redisplay, so it counts in one pass
 without sorting."
   (let ((blocked 0) (done 0))
     (maphash (lambda (_id agent)
-               (when (buffer-live-p (seance-agent-buffer agent))
+               (when (seance--agent-live-p agent)
                  (pcase (seance-agent-status agent)
                    ('blocked (cl-incf blocked))
                    ('done (cl-incf done)))))
@@ -361,7 +374,7 @@ session has a name, so this returns NAME or \"\"."
   "Return the current buffer's agent status for ghostel's buffer pickers.
 The value of `ghostel-annotation-function' in tracked buffers."
   (when-let* ((agent (seance--buffer-agent)))
-    (seance--status-label (seance-agent-status agent))))
+    (seance--status-label agent)))
 
 (defun seance--format-tokens (tokens)
   "Return TOKENS as a short count such as 812, 52k or 1.2M."
@@ -380,11 +393,11 @@ The value of `ghostel-annotation-function' in tracked buffers."
 (defun seance--entry (agent)
   "Return the `tabulated-list-entries' entry for AGENT."
   (list (seance-agent-id agent)
-        (vector (seance--status-label (seance-agent-status agent))
+        (vector (seance--status-label agent)
                 (buffer-name (seance-agent-buffer agent))
                 (or (seance-agent-model agent) "")
                 (seance--format-context agent)
-                (abbreviate-file-name (or (seance-agent-cwd agent) ""))
+                (seance--agent-cwd-label agent)
                 (seance--format-age (- (float-time) (seance-agent-changed agent)))
                 (seance--truncate (seance--agent-title agent))
                 (or (seance-agent-message agent) ""))))
@@ -458,7 +471,7 @@ DIVISOR defaults to 2, for half the frame."
 (defun seance--line-agent ()
   "Return the live agent on the current line of the board, or nil."
   (when-let* ((agent (gethash (tabulated-list-get-id) seance--agents))
-              ((buffer-live-p (seance-agent-buffer agent))))
+              ((seance--agent-live-p agent)))
     agent))
 
 (defun seance--agent-lines (pred)
@@ -482,10 +495,14 @@ DIVISOR defaults to 2, for half the frame."
   (or (seance--line-agent)
       (user-error "No agent on this line")))
 
+(defun seance--list-buffer ()
+  "Return the buffer of the live agent on the current line of the board."
+  (seance-agent-buffer (seance--list-agent)))
+
 (defun seance-list-kill ()
   "Kill the agent on the current line, after confirming."
   (interactive)
-  (let ((buffer (seance-agent-buffer (seance--list-agent))))
+  (let ((buffer (seance--list-buffer)))
     (when (yes-or-no-p (format "Kill agent in %s? " (buffer-name buffer)))
       ;; Already confirmed, so skip the running-process query.
       (let ((kill-buffer-query-functions nil))
@@ -535,7 +552,7 @@ On the control screen, show it in the window below the board.  In the
 transcript, \\[seance-transcript-toggle] goes to the agent."
   (interactive)
   (let ((buffer (seance--open-transcript
-                 (seance-agent-buffer (seance--list-agent)))))
+                 (seance--list-buffer))))
     (seance--show-agent buffer display-buffer--same-window-action)
     ;; After display, which may restore the window's old point.
     (goto-char (point-max))))
@@ -543,7 +560,7 @@ transcript, \\[seance-transcript-toggle] goes to the agent."
 (defun seance--agent-directory (agent)
   "Return AGENT's working directory, or else where it was launched."
   (or (seance-agent-cwd agent)
-      (buffer-local-value 'default-directory (seance-agent-buffer agent))))
+      (seance--agent-launch-directory agent)))
 
 (defun seance--open-in-agent-directory (open)
   "Call OPEN with the current line's agent's directory, off the board.
@@ -590,8 +607,9 @@ NAME is left out when it is nil or blank."
       (format "*%s*" base))))
 
 (defun seance--split-agent-buffer-name (buffer)
-  "Return (BASE . NAME) from agent BUFFER's name, the reverse of
-`seance--agent-buffer-name'.  NAME is nil if it has none."
+  "Return (BASE . NAME) from agent BUFFER's name.
+This is the reverse of `seance--agent-buffer-name'.  NAME is nil if the
+buffer has none."
   (let ((old (buffer-name buffer)))
     (if (string-match seance--buffer-name-regexp old)
         (cons (match-string 1 old) (match-string 2 old))
@@ -602,7 +620,7 @@ NAME is left out when it is nil or blank."
 A blank NAME takes the name off.  Interactively, rename the agent on
 the current line."
   (interactive
-   (let ((buffer (seance-agent-buffer (seance--list-agent))))
+   (let ((buffer (seance--list-buffer)))
      (list buffer
            (read-string "Name (empty for none): "
                         (cdr (seance--split-agent-buffer-name buffer))))))
@@ -622,14 +640,14 @@ the current line."
 On the control screen, show it in the window below the board and
 select that window."
   (interactive)
-  (seance--show-agent (seance-agent-buffer (seance--list-agent))
+  (seance--show-agent (seance--list-buffer)
                       display-buffer--same-window-action))
 
 (defun seance-list-display ()
   "Show the agent on the current line in another window, staying here.
 On the control screen, show it in the window below the board."
   (interactive)
-  (let ((buffer (seance-agent-buffer (seance--list-agent))))
+  (let ((buffer (seance--list-buffer)))
     (if-let* ((target (seance--control-target)))
         (set-window-buffer target buffer)
       (display-buffer buffer '(nil (inhibit-same-window . t))))))
@@ -641,8 +659,7 @@ control screen, the new agent shows in the window below the board."
   (interactive)
   (let* ((agent (seance--line-agent))
          (default-directory (if agent
-                                (buffer-local-value 'default-directory
-                                                    (seance-agent-buffer agent))
+                                (seance--agent-launch-directory agent)
                               default-directory)))
     (call-interactively #'seance-launch)))
 
@@ -932,11 +949,11 @@ one that is not the current buffer."
           (lambda (name)
             (when-let* ((agent (cdr (assoc name table))))
               (concat (make-string (- (1+ width) (string-width name)) ?\s)
-                      (string-pad (seance--status-label (seance-agent-status agent)) 8)
+                      (string-pad (seance--status-label agent) 8)
                       (truncate-string-to-width (seance--agent-summary agent) 40
                                                 nil ?\s t)
                       "  "
-                      (abbreviate-file-name (or (seance-agent-cwd agent) ""))))))
+                      (seance--agent-cwd-label agent)))))
          (collection
           (lambda (string pred action)
             (if (eq action 'metadata)

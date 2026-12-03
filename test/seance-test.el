@@ -305,7 +305,8 @@ BUFFERS is a symbol, or a list of them.  The first buffer is named
   (seance-test-with-terminal terminal
     (seance-test-report "1" 'hook_event_name "UserPromptSubmit"
                             'cwd temporary-file-directory)
-    (let ((opened nil))
+    (let ((opened nil)
+          (directory (file-name-as-directory temporary-file-directory)))
       (cl-letf (((symbol-function 'dired)
                  (lambda (directory) (setq opened (list 'dired directory
                                                         (selected-window)))))
@@ -316,19 +317,13 @@ BUFFERS is a symbol, or a list of them.  The first buffer is named
           (seance-control)
           (let ((below (window-parameter nil 'seance-control)))
             (seance-list-status)
-            (should (equal opened (list 'dired
-                                        (file-name-as-directory
-                                         temporary-file-directory)
-                                        below)))
+            (should (equal opened (list 'dired directory below)))
             ;; j opens Dired there whether or not it is in Git.
             (select-window (window-in-direction 'above))
             (setq opened nil)
             (cl-letf (((symbol-function 'magit-toplevel) (lambda (&rest _) "/repo/")))
               (seance-list-dired))
-            (should (equal opened (list 'dired
-                                        (file-name-as-directory
-                                         temporary-file-directory)
-                                        below)))
+            (should (equal opened (list 'dired directory below)))
             (seance-control-quit)))
         (cl-letf (((symbol-function 'magit-toplevel) (lambda (&rest _) "/repo/"))
                   ((symbol-function 'magit-status-setup-buffer)
@@ -340,8 +335,7 @@ BUFFERS is a symbol, or a list of them.  The first buffer is named
             (seance)
             (seance-list-status)
             ;; In the window the board was called from, not another.
-            (should (equal opened (list 'magit (file-name-as-directory
-                                                temporary-file-directory)
+            (should (equal opened (list 'magit directory
                                         '(display-buffer-same-window))))))))
     (kill-buffer seance-buffer-name)))
 
