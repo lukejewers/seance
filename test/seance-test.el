@@ -461,6 +461,49 @@ BUFFERS is a symbol, or a list of them.  The first buffer is named
       (should (equal seen-default (buffer-name terminal)))
       (should (string-match-p "done.*Fix login bug.*/tmp/project" seen-annotation)))))
 
+(ert-deftest seance-test-board-cannot-be-spoofed ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "Notification"
+                            'notification_type "permission_prompt"
+                            'message "Approve?\n done  *claude: bank*  fake\u202eevil"
+                            'cwd "/tmp/a\nb")
+    (seance-test-report "1" 'model_name "Opus\r\e[2J")
+    (with-current-buffer terminal
+      (setq-local ghostel-title "✳ Title\nfake row\u2066"))
+    (with-current-buffer (seance--board)
+      ;; One agent, one row, with no control or direction characters.
+      (should (= (count-lines (point-min) (point-max)) 1))
+      (should-not (string-match-p "[\u0000-\u0009\u000b-\u001f\u202e\u2066]"
+                                  (buffer-string)))
+      ;; The line break became a space.
+      (should (string-match-p "Approve\\?  done" (buffer-string))))
+    ;; Fields of the wrong type are dropped, not shown or fatal.
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd 42)
+    (seance-test-report "1" 'model_name 7)
+    (let ((agent (gethash "1" seance--agents)))
+      (should-not (seance-agent-cwd agent))
+      (should-not (seance-agent-model agent)))
+    (seance--board)
+    (kill-buffer seance-buffer-name)))
+
+(ert-deftest seance-test-reads-only-regular-files ()
+  ;; A repository could make its settings a pipe or a link to a device.
+  (should-not (seance--read-json-file "/dev/zero"))
+  (should-not (seance--read-json-file "/nonexistent/settings.json"))
+  (let ((big (make-temp-file "seance-big" nil ".json")))
+    (unwind-protect
+        (progn
+          (with-temp-file big
+            (insert "{\"statusLine\":{\"command\":\"x\"}}"))
+          (should (seance--read-json-file big))
+          (with-temp-file big
+            (insert "{\"a\":\"" (make-string (* 1024 1024) ?x) "\"}"))
+          (should-not (seance--read-json-file big)))
+      (delete-file big)))
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "SessionStart" 'transcript_path "/dev/zero")
+    (should-error (seance--transcript-file terminal) :type 'user-error)))
+
 (ert-deftest seance-test-board-highlights-line ()
   (seance-test-with-terminal _terminal
     (seance-test-report "1" 'hook_event_name "UserPromptSubmit")

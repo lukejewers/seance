@@ -174,6 +174,17 @@ agent's own process has exited."
               (own (seance-agent-pid agent)))
     (and (/= pid own) (process-attributes own) t)))
 
+(defun seance--display-text (value)
+  "Return VALUE, a string, safe to show on one line, or nil if not a string.
+Control characters, line breaks included, and bidirectional formatting
+characters become spaces.  Agents, and the programs and models behind
+them, choose titles and messages, and these characters could otherwise
+break the board's rows or reorder what it shows."
+  (and (stringp value)
+       (replace-regexp-in-string
+        "[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+        " " value t t)))
+
 (defun seance--update-info (id event)
   "Record the model and context use in EVENT for the agent tagged ID.
 EVENT carries them as model_name, context_tokens and context_percent,
@@ -190,8 +201,8 @@ transcript_path, which the board does not show."
       (when (stringp transcript)
         (setf (seance-agent-transcript agent) transcript))
       (when model
-        (unless (equal (seance-agent-model agent) (cdr model))
-          (setf (seance-agent-model agent) (cdr model)
+        (unless (equal (seance-agent-model agent) (seance--display-text (cdr model)))
+          (setf (seance-agent-model agent) (seance--display-text (cdr model))
                 changed t)))
       (when (or tokens percent
                 (equal (alist-get 'hook_event_name event) "SessionStart"))
@@ -234,7 +245,8 @@ The caller redraws the board."
         (with-current-buffer buffer
           (setq-local ghostel-annotation-function #'seance--annotation))
         (setf (seance-agent-buffer agent) buffer
-              (seance-agent-cwd agent) (alist-get 'cwd event)
+              (seance-agent-cwd agent) (let ((cwd (alist-get 'cwd event)))
+                                         (and (stringp cwd) cwd))
               (seance-agent-pid agent) (or (alist-get 'pid event)
                                            (seance-agent-pid agent)))
         (when (and (seance--set-status agent status (alist-get 'message event))
@@ -246,7 +258,8 @@ The caller redraws the board."
   "Set AGENT to STATUS, and return non-nil if that changed its status.
 MESSAGE says what a blocked agent is waiting for; other statuses
 have none."
-  (setf (seance-agent-message agent) (and (eq status 'blocked) message))
+  (setf (seance-agent-message agent) (and (eq status 'blocked)
+                                         (seance--display-text message)))
   (unless (eq status (seance-agent-status agent))
     (setf (seance-agent-status agent) status
           (seance-agent-changed agent) (float-time))
@@ -287,7 +300,7 @@ its prompt.  The agent's next hook event overrides either guess."
 
 (defun seance--agent-cwd-label (agent)
   "Return AGENT's working directory for display, or the empty string."
-  (abbreviate-file-name (or (seance-agent-cwd agent) "")))
+  (seance--display-text (abbreviate-file-name (or (seance-agent-cwd agent) ""))))
 
 (defconst seance--generic-titles '("Claude Code" "pi")
   "Terminal titles that say nothing about what the agent is doing.")
@@ -359,8 +372,9 @@ session has a name, so this returns NAME or \"\"."
 
 (defun seance--agent-title (agent)
   "Return the terminal title of AGENT's buffer, or the empty string."
-  (seance--clean-title (with-current-buffer (seance-agent-buffer agent)
-                         (and (boundp 'ghostel-title) ghostel-title))))
+  (seance--clean-title
+   (seance--display-text (with-current-buffer (seance-agent-buffer agent)
+                           (and (boundp 'ghostel-title) ghostel-title)))))
 
 (defun seance--truncate (string)
   "Return STRING cut to the width of the board's Title column."
@@ -795,13 +809,24 @@ Blocked agents come before agents that have finished."
     (message "No agents need attention")))
 
 (defun seance--read-json-file (file)
-  "Return the JSON object in FILE as an alist, or nil if it can't be read."
-  (when (file-readable-p file)
+  "Return the JSON object in FILE as an alist, or nil if it can't be read.
+Only a readable regular file of up to 1 MiB is read: a project's settings
+come from its repository, which could make one a pipe, a device or a
+huge file to hang Emacs."
+  (when (seance--safe-file-p file (* 1024 1024))
     (ignore-errors
       (with-temp-buffer
         (insert-file-contents file)
         (json-parse-buffer :object-type 'alist
                            :null-object :null :false-object :false)))))
+
+(defun seance--safe-file-p (file &optional max-size)
+  "Return non-nil if FILE is a readable regular file, of at most MAX-SIZE bytes.
+Reading a pipe or a device such as /dev/zero would never finish."
+  (and (file-regular-p file)
+       (file-readable-p file)
+       (or (not max-size)
+           (<= (file-attribute-size (file-attributes file)) max-size))))
 
 (defun seance--claude-statusline (directory)
   "Return the statusLine setting Claude Code would use in DIRECTORY.
@@ -1183,7 +1208,7 @@ Signal a `user-error' if it is not an agent or has none yet."
   (let* ((agent (or (seance--buffer-agent buffer)
                     (user-error "%s is not a seance agent" (buffer-name buffer))))
          (file (seance-agent-transcript agent)))
-    (unless (and file (file-readable-p file))
+    (unless (and (stringp file) (seance--safe-file-p file))
       (user-error "No transcript for %s yet" (buffer-name buffer)))
     file))
 
