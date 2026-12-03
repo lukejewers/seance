@@ -4,6 +4,8 @@ A status board for Claude Code and Pi agents running in
 [ghostel](https://github.com/dakra/ghostel) buffers. Agents report to
 Emacs through hooks and `emacsclient`. There's nothing else to run.
 
+![The control screen: the board above an agent's transcript](screenshot.png)
+
 ## Commands
 
 - `seance` pops up the board: one line per agent with its status
