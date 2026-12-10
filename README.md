@@ -1,6 +1,7 @@
 # seance
 
-A status board for Claude Code and Pi agents running in
+A status board for Claude Code, Pi and Antigravity CLI (`agy`) agents
+running in
 [ghostel](https://github.com/dakra/ghostel) buffers. Agents report to
 Emacs through hooks and `emacsclient`. There's nothing else to run.
 
@@ -26,7 +27,8 @@ Emacs through hooks and `emacsclient`. There's nothing else to run.
   conversation as read-only Markdown. Prompts are headings and tool calls
   are one line each. Thinking and tool output are left out. `q` goes back
   to the agent and `g` rereads the conversation. For Pi it follows the
-  branch you're on.
+  branch you're on. Antigravity's transcript is there once you've sent
+  the first prompt.
 
 The mode line shows `[2 blocked, 1 done]` when agents need you. You also
 get a message when an agent you're not looking at blocks or finishes. A
@@ -83,7 +85,9 @@ terminals opened after it's turned on.
 
 Agents started with `seance-launch` need no other setup. Claude Code gets
 this repo as a plugin and `bin/seance-statusline` as its status line, for
-that session only. Pi gets `pi/seance.ts`.
+that session only. Pi gets `pi/seance.ts`. Antigravity gets
+`bin/seance-statusline` as its status line through `--settings`, wrapping
+yours from `~/.gemini/antigravity-cli/settings.json` if you have one.
 
 ### Agents started by hand
 
@@ -110,10 +114,23 @@ own status line command, if you have one:
 }
 ```
 
+Antigravity reports only through its status line, so for `agy` that's
+the whole integration. Add this to `~/.gemini/antigravity-cli/settings.json`.
+`stack_with_default` keeps agy's own status line. If you have a status line
+command of your own, pass it as above instead.
+
+```json
+"statusLine": {
+  "type": "command",
+  "command": "~/projects/seance/bin/seance-statusline",
+  "stack_with_default": true
+}
+```
+
 ## Options
 
 - `seance-agent-commands`: agents `seance-launch` offers, as
-  `(NAME PROGRAM ARGS...)`. Default `claude` and `pi`. Run without a
+  `(NAME PROGRAM ARGS...)`. Default `claude`, `pi` and `agy`. Run without a
   shell, so the program must be on `exec-path`.
 - `seance-launch-ask-name`: always ask for a name. Default nil.
 - `seance-load-integrations`: pass the plugin and extension flags when
@@ -161,6 +178,15 @@ until you send it something.
 
 A `claude -p` started by an agent inherits its ID. Reports carry the
 process ID, so Emacs ignores the child while the agent itself is running.
+
+Antigravity has hooks, but none for permission prompts, and seance
+can't load them for one session. Instead `bin/seance-statusline` reports
+the agent state from agy's status line: working while it's busy, blocked
+while a tool approval is showing, and done when it goes back to idle.
+The status line runs at most every 300ms, so a very short turn may not
+show as working. Antigravity has no session end either, so an agent you
+quit stays on the board until you kill its buffer. It sets no terminal
+title, so the Title column shows its conversation title instead.
 
 Hooks don't include the model or context use. For Claude Code these come
 from `bin/seance-statusline`, which forwards them to Emacs and then runs

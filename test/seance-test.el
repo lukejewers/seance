@@ -1455,4 +1455,226 @@ Runs the server hooks seance uses, in the order emacsclient would."
     (with-current-buffer terminal
       (should-error (seance-transcript-toggle) :type 'user-error))))
 
+;;; Antigravity CLI
+
+(defun seance-test-agy (id state &rest fields)
+  "Report an Antigravity status line event in STATE, with FIELDS, for ID."
+  (apply #'seance-test-report id 'hook_event_name "AgyState" 'agent_state state
+         fields))
+
+(ert-deftest seance-test-agy-tracks-lifecycle ()
+  (seance-test-with-terminal terminal
+    (seance-test-agy "1" "authenticating" 'cwd "/tmp/project")
+    (should (eq (seance-test-status "1") 'idle))
+    (should (eq (seance-agent-buffer (gethash "1" seance--agents)) terminal))
+    ;; Starting up and sitting idle are not a finished turn.
+    (seance-test-agy "1" "idle")
+    (should (eq (seance-test-status "1") 'idle))
+    (seance-test-agy "1" "working")
+    (should (eq (seance-test-status "1") 'working))
+    (seance-test-agy "1" "tool_use" 'tool_confirmation_pending t
+                     'message "Waiting for tool approval")
+    (should (eq (seance-test-status "1") 'blocked))
+    (should (equal (seance-agent-message (gethash "1" seance--agents))
+                   "Waiting for tool approval"))
+    (seance-test-agy "1" "tool_use")
+    (should (eq (seance-test-status "1") 'working))
+    (should-not (seance-agent-message (gethash "1" seance--agents)))
+    (seance-test-agy "1" "idle")
+    (should (eq (seance-test-status "1") 'done))
+    ;; Still idle on the next report: no new turn has finished.
+    (seance--set-status (gethash "1" seance--agents) 'idle)
+    (seance-test-agy "1" "idle")
+    (should (eq (seance-test-status "1") 'idle))
+    (seance-test-agy "1" "working")
+    (seance-test-agy "1" "error")
+    (should (eq (seance-test-status "1") 'done))))
+
+(ert-deftest seance-test-report-answers-t-when-recorded ()
+  ;; The status line caches only reports Emacs answers t to, so a report
+  ;; that changes nothing must still answer t, or it is sent again on
+  ;; every redraw.
+  (seance-test-with-terminal _terminal
+    (should-not (seance-test-report "1" 'hook_event_name "Info" 'model_name "G"))
+    (should (eq (seance-test-agy "1" "idle" 'model_name "G") t))
+    (should (eq (seance-test-agy "1" "idle" 'model_name "G") t))
+    (should (eq (seance-test-report "1" 'hook_event_name "Info" 'model_name "G") t))
+    (should-not (seance-test-report "2" 'hook_event_name "SessionStart"))))
+
+(ert-deftest seance-test-agy-prompt ()
+  (should (equal (seance--agy-prompt
+                  "<USER_REQUEST>\nFix it\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>x</USER_SETTINGS_CHANGE>")
+                 "Fix it"))
+  (should (equal (seance--agy-prompt "plain") "plain"))
+  (should-not (seance--agy-prompt "<USER_REQUEST>\n\n</USER_REQUEST>"))
+  ;; A long prompt must not overflow the regexp matcher.
+  (let ((long (make-string 200000 ?x)))
+    (should (equal (seance--agy-prompt (concat "<USER_REQUEST>\n" long "\n</USER_REQUEST>"))
+                   long))))
+
+(ert-deftest seance-test-agy-interrupt-stays-idle ()
+  (seance-test-with-terminal terminal
+    (seance-test-agy "1" "working")
+    (with-current-buffer terminal
+      (let ((last-command-event 'escape))
+        (seance--note-input)))
+    (should (eq (seance-test-status "1") 'idle))
+    (seance-test-agy "1" "idle")
+    (should (eq (seance-test-status "1") 'idle))))
+
+(ert-deftest seance-test-agy-title ()
+  (seance-test-with-terminal terminal
+    (seance-test-agy "1" "idle" 'title :null)
+    (let ((agent (gethash "1" seance--agents)))
+      (should (equal (seance--agent-title agent) ""))
+      (seance-test-agy "1" "working" 'title "Fix\nlogin")
+      (should (equal (seance--agent-title agent) "Fix login"))
+      ;; A terminal title wins.
+      (with-current-buffer terminal
+        (setq-local ghostel-title "Other"))
+      (should (equal (seance--agent-title agent) "Other")))))
+
+(ert-deftest seance-test-statusline-reports-agy-state ()
+  (let ((input (json-serialize
+                '((product . "antigravity")
+                  (session_id . "e12a")
+                  (cwd . "/tmp/project")
+                  (agent_state . "tool_use")
+                  (tool_confirmation_pending . t)
+                  (conversation_title . "Fix login")
+                  (transcript_path . "/tmp/t.jsonl")
+                  (model . ((id . "Gemini") (display_name . "Gemini")))
+                  (context_window . ((used_percentage . 1.5)
+                                     (current_usage . ((input_tokens . 2000)
+                                                       (cache_read_input_tokens . 8000)))))))))
+    (pcase-let ((`(,_ ,_ ,forms) (seance-test-run-statusline '("SEANCE_ID=3") input)))
+      (should (= (length forms) 1))
+      (let ((event (json-parse-string (nth 2 (car forms)) :object-type 'alist)))
+        (should (equal (alist-get 'hook_event_name event) "AgyState"))
+        (should (equal (alist-get 'agent_state event) "tool_use"))
+        (should (eq (alist-get 'tool_confirmation_pending event) t))
+        (should (equal (alist-get 'message event) "Waiting for tool approval"))
+        (should (equal (alist-get 'title event) "Fix login"))
+        (should (equal (alist-get 'cwd event) "/tmp/project"))
+        (should (equal (alist-get 'transcript_path event) "/tmp/t.jsonl"))
+        (should (equal (alist-get 'model_name event) "Gemini"))
+        (should (equal (alist-get 'context_tokens event) 10000))
+        (should (integerp (alist-get 'pid event)))))))
+
+(defmacro seance-test-with-agy-settings (user &rest body)
+  "Run BODY with HOME holding Antigravity settings with JSON string USER.
+No settings file when USER is nil."
+  (declare (indent 1))
+  (let ((home (make-symbol "home")))
+    `(let* ((,home (make-temp-file "seance" t))
+            (process-environment (cons (concat "HOME=" ,home) process-environment)))
+       (unwind-protect
+           (progn
+             (when ,user
+               (make-directory (expand-file-name ".gemini/antigravity-cli" ,home) t)
+               (with-temp-file (expand-file-name ".gemini/antigravity-cli/settings.json"
+                                                 ,home)
+                 (insert ,user)))
+             ,@body)
+         (delete-directory ,home t)))))
+
+(defun seance-test-agy-statusline ()
+  "Return the statusLine `seance--integration-args' gives agy."
+  (let ((args (seance--integration-args "/opt/bin/agy" "/tmp/")))
+    (should (equal (car args) "--settings"))
+    (alist-get 'statusLine (json-parse-string (nth 1 args) :object-type 'alist
+                                              :false-object :false))))
+
+(ert-deftest seance-test-agy-settings-without-statusline ()
+  (seance-test-with-agy-settings nil
+    (let ((statusline (seance-test-agy-statusline)))
+      (should (equal (alist-get 'command statusline)
+                     (shell-quote-argument
+                      (expand-file-name "bin/seance-statusline" seance--root))))
+      ;; Keep the CLI's own status line, with seance's empty one below.
+      (should (eq (alist-get 'stack_with_default statusline) t)))))
+
+(ert-deftest seance-test-agy-settings-wrap-user-statusline ()
+  (seance-test-with-agy-settings
+      "{\"statusLine\":{\"type\":\"command\",\"command\":\"~/line.sh\",\"padding\":1}}"
+    (let ((statusline (seance-test-agy-statusline)))
+      (should (string-suffix-p (concat " " (shell-quote-argument "~/line.sh"))
+                               (alist-get 'command statusline)))
+      (should (equal (alist-get 'padding statusline) 1))
+      (should-not (assq 'stack_with_default statusline)))))
+
+(defconst seance-test-agy-transcript-lines
+  '(((step_index . 0) (source . "USER_EXPLICIT") (type . "USER_INPUT") (status . "DONE")
+     (content . "<USER_REQUEST>\nFix the bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe time.\n</ADDITIONAL_METADATA>"))
+    ((step_index . 1) (source . "MODEL") (type . "PLANNER_RESPONSE") (status . "DONE")
+     (thinking . "Hmm")
+     (content . "Looking.")
+     (tool_calls . [((name . "run_command")
+                     (args . ((CommandLine . "\"make test\"")
+                              (WaitMsBeforeAsync . "5000"))))
+                    ((name . "view_file")
+                     (args . ((AbsolutePath . "\"/src/seance.el\""))))]))
+    ((step_index . 2) (source . "MODEL") (type . "GENERIC") (status . "DONE")
+     (content . "Command exited with code 0."))
+    ((step_index . 3) (source . "MODEL") (type . "PLANNER_RESPONSE") (status . "DONE")
+     (content . "Fixed it."))
+    ((step_index . 4) (source . "USER_EXPLICIT") (type . "USER_INPUT") (status . "DONE")
+     (content . "<USER_REQUEST>\nNext\n</USER_REQUEST>"))
+    ((step_index . 5) (source . "MODEL") (type . "PLANNER_RESPONSE") (status . "CANCELED")
+     (content . ""))))
+
+(ert-deftest seance-test-agy-transcript-renders-markdown ()
+  (let ((file (make-temp-file "seance-agy" nil ".jsonl")))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (dolist (line seance-test-agy-transcript-lines)
+              (insert (json-serialize line) "\n")))
+          (should (equal (seance-test-transcript-markdown file)
+                         "# You
+
+Fix the bug
+
+## Antigravity
+
+Looking.
+
+- `run_command: make test`
+- `view_file: /src/seance.el`
+
+Fixed it.
+
+# You
+
+Next
+
+*Interrupted*
+
+")))
+      (delete-file file))))
+
+(ert-deftest seance-test-agy-transcript-path ()
+  (let* ((home (make-temp-file "seance" t))
+         (app (expand-file-name ".gemini/antigravity/brain/c1/t.jsonl" home))
+         (cli (expand-file-name ".gemini/antigravity-cli/brain/c1/t.jsonl" home)))
+    (unwind-protect
+        (progn
+          ;; Neither exists yet: keep the path as reported.
+          (should (equal (seance--agy-transcript-path app) app))
+          (make-directory (file-name-directory cli) t)
+          (write-region "" nil cli)
+          (should (equal (seance--agy-transcript-path app) cli))
+          ;; Antigravity 2.0's own transcripts are where it says.
+          (make-directory (file-name-directory app) t)
+          (write-region "" nil app)
+          (should (equal (seance--agy-transcript-path app) app))
+          (should-not (seance--agy-transcript-path nil))
+          (should (equal (seance--agy-transcript-path "/tmp/x.jsonl") "/tmp/x.jsonl")))
+      (delete-directory home t))))
+
+(ert-deftest seance-test-agy-prompt-file ()
+  (should (string-match-p seance--prompt-file-regexp
+                          "/var/folders/x/T/jetski-prompt-1174663245.txt"))
+  (should-not (string-match-p seance--prompt-file-regexp "/tmp/jetski-prompt-1/notes.md")))
+
 ;;; seance-test.el ends here

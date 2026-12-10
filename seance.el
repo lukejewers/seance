@@ -7,11 +7,13 @@
 
 ;;; Commentary:
 
-;; Tracks Claude Code sessions running in ghostel buffers.  Each ghostel
-;; terminal gets a SEANCE_ID environment variable when it spawns.
-;; Claude Code hooks run bin/seance-hook, which reports lifecycle
-;; events back to Emacs with emacsclient.  Agents show up in a board
-;; buffer, a mode-line lighter and notifications.  See README.md.
+;; Tracks Claude Code, Pi and Antigravity CLI sessions running in ghostel
+;; buffers.  Each ghostel terminal gets a SEANCE_ID environment variable
+;; when it spawns.  Claude Code hooks run bin/seance-hook, which reports
+;; lifecycle events back to Emacs with emacsclient.  Antigravity
+;; reports through its status line, bin/seance-statusline.  Agents show
+;; up in a board buffer, a mode-line lighter and notifications.  See
+;; README.md.
 
 ;;; Code:
 
@@ -62,7 +64,8 @@ redraws only when an agent reports something."
   :type 'boolean)
 
 (defcustom seance-agent-commands '(("claude" "claude")
-                                   ("pi" "pi"))
+                                   ("pi" "pi")
+                                   ("agy" "agy"))
   "Agents `seance-launch' can start.
 Each element is (NAME PROGRAM ARGS...).  PROGRAM is looked up in
 `exec-path' and run directly, without a shell."
@@ -72,9 +75,11 @@ Each element is (NAME PROGRAM ARGS...).  PROGRAM is looked up in
 (defcustom seance-load-integrations t
   "Whether `seance-launch' loads seance's agent integrations itself.
 When non-nil, Claude Code gets this checkout as a plugin with
---plugin-dir and Pi gets pi/seance.ts with -e, so launched agents
-report to the board without installing anything.  Turn this off if
-you have installed the integrations and do not want them loaded twice."
+--plugin-dir, Pi gets pi/seance.ts with -e and the Antigravity CLI
+gets bin/seance-statusline as its status line with --settings, so
+launched agents report to the board without installing anything.
+Turn this off if you have installed the integrations and do not want
+them loaded twice."
   :type 'boolean)
 
 (defcustom seance-claude-statusline t
@@ -111,7 +116,7 @@ nil, `seance-launch' asks only with two prefix arguments."
 
 (cl-defstruct (seance-agent (:constructor seance-agent-create))
   id buffer status message cwd changed context-tokens context-percent model pid
-  transcript)
+  transcript title)
 
 (defvar seance--agents (make-hash-table :test #'equal)
   "Agents keyed by SEANCE_ID.")
@@ -133,11 +138,28 @@ Claude Code also notifies for things that need nothing from you, such
 as a finished login or an answered MCP question.  nil is for agents that
 send no type; ui_prompt is Pi's.")
 
-(defun seance--event-status (event)
+(defconst seance--agy-working-states '("working" "tool_use" "reviewing")
+  "Antigravity CLI agent states in which the agent is busy.")
+
+(defun seance--agy-status (event previous)
+  "Return the status implied by Antigravity status line EVENT, or nil.
+PREVIOUS is the agent's status before EVENT, nil for a new agent.  The
+status line says only what the agent is doing now, so going from busy
+to idle means it has finished.  nil leaves the status as it is."
+  (let ((state (alist-get 'agent_state event)))
+    (cond ((alist-get 'tool_confirmation_pending event) 'blocked)
+          ((member state seance--agy-working-states) 'working)
+          ((memq previous '(working blocked))
+           (and (member state '("idle" "error")) 'done))
+          ((not previous) 'idle))))
+
+(defun seance--event-status (event &optional previous)
   "Return the status implied by hook EVENT, or nil to ignore it.
-EVENT is an alist parsed from Claude Code hook input.  The status
-`ended' means the session is over."
+EVENT is an alist parsed from Claude Code hook input, or from the
+Antigravity CLI's status line, which needs PREVIOUS, the agent's
+status before EVENT.  The status `ended' means the session is over."
   (pcase (alist-get 'hook_event_name event)
+    ("AgyState" (seance--agy-status event previous))
     ("SessionStart" 'idle)
     ("UserPromptSubmit" 'working)
     ((or "PostToolUse" "PostToolUseFailure")
@@ -152,16 +174,20 @@ EVENT is an alist parsed from Claude Code hook input.  The status
                     'ended))))
 
 (defun seance-report (id json)
-  "Record the Claude Code hook event JSON for the terminal tagged ID.
-Called by bin/seance-hook through emacsclient."
+  "Record the hook or status line event JSON for the terminal tagged ID.
+Called by bin/seance-hook and bin/seance-statusline through
+emacsclient.  Returns t if the agent is tracked once JSON is recorded,
+changed or not, so the status line stops sending the same report."
   (let* ((event (json-parse-string json :object-type 'alist
                                    :null-object nil :false-object nil))
-         (status (seance--event-status event)))
+         (agent (gethash id seance--agents))
+         (status (seance--event-status event (and agent (seance-agent-status agent)))))
     (unless (seance--foreign-p id event)
       (when status
         (seance--update id status event))
       (when (or (seance--update-info id event) status)
-        (seance--refresh)))))
+        (seance--refresh))
+      (and (gethash id seance--agents) t))))
 
 (defun seance--foreign-p (id event)
   "Return non-nil if EVENT is not from the agent tagged ID.
@@ -189,21 +215,27 @@ break the board's rows or reorder what it shows."
   "Record the model and context use in EVENT for the agent tagged ID.
 EVENT carries them as model_name, context_tokens and context_percent,
 any of which may be null when unknown.  A SessionStart event without
-the context fields clears the context use.  Returns non-nil if that
-changed anything shown on the board.  Also records EVENT's
-transcript_path, which the board does not show."
+the context fields clears the context use.  Also records EVENT's
+title, for agents that set no terminal title, and its
+transcript_path, which the board does not show.  Returns non-nil if
+that changed anything shown on the board."
   (when-let* ((agent (gethash id seance--agents)))
     (let ((model (assq 'model_name event))
           (tokens (assq 'context_tokens event))
           (percent (assq 'context_percent event))
+          (title (assq 'title event))
           (transcript (alist-get 'transcript_path event))
           (changed nil))
       (when (stringp transcript)
         (setf (seance-agent-transcript agent) transcript))
-      (when model
-        (unless (equal (seance-agent-model agent) (seance--display-text (cdr model)))
-          (setf (seance-agent-model agent) (seance--display-text (cdr model))
-                changed t)))
+      (cl-macrolet ((set-text (place field)
+                      `(when ,field
+                         (let ((text (seance--display-text (cdr ,field))))
+                           (unless (equal ,place text)
+                             (setf ,place text
+                                   changed t))))))
+        (set-text (seance-agent-title agent) title)
+        (set-text (seance-agent-model agent) model))
       (when (or tokens percent
                 (equal (alist-get 'hook_event_name event) "SessionStart"))
         (unless (and (eql (seance-agent-context-tokens agent) (cdr tokens))
@@ -371,10 +403,15 @@ session has a name, so this returns NAME or \"\"."
         (t (replace-regexp-in-string "\\`[^[:alnum:][:space:]]\\{1,2\\} +" "" title))))
 
 (defun seance--agent-title (agent)
-  "Return the terminal title of AGENT's buffer, or the empty string."
-  (seance--clean-title
-   (seance--display-text (with-current-buffer (seance-agent-buffer agent)
-                           (and (boundp 'ghostel-title) ghostel-title)))))
+  "Return the terminal title of AGENT's buffer, or the empty string.
+The Antigravity CLI sets no terminal title, so without one this is
+the conversation title the agent reported, if any."
+  (let ((title (seance--clean-title
+                (seance--display-text (with-current-buffer (seance-agent-buffer agent)
+                                        (and (boundp 'ghostel-title) ghostel-title))))))
+    (if (string-empty-p title)
+        (or (seance-agent-title agent) "")
+      title)))
 
 (defun seance--truncate (string)
   "Return STRING cut to 40 columns, to keep a notification short."
@@ -838,6 +875,38 @@ Reading a pipe or a device such as /dev/zero would never finish."
        (or (not max-size)
            (<= (file-attribute-size (file-attributes file)) max-size))))
 
+(defun seance--statusline-setting (statusline &optional extra)
+  "Return STATUSLINE, a statusLine setting, wrapped in bin/seance-statusline.
+The command becomes bin/seance-statusline, given STATUSLINE's own
+command, if any, to run.  STATUSLINE's other keys, such as padding,
+are kept.  Without a command of its own, EXTRA, an alist, is added."
+  (let* ((command (alist-get 'command statusline))
+         (own (and (stringp command) (not (string-empty-p command))))
+         (extra (unless own extra))
+         (wrapper (shell-quote-argument
+                   (expand-file-name "bin/seance-statusline" seance--root))))
+    `((type . "command")
+      ,@(seq-remove (lambda (entry)
+                      (memq (car entry) `(type command ,@(mapcar #'car extra))))
+                    statusline)
+      ,@extra
+      (command . ,(if own
+                      (concat wrapper " " (shell-quote-argument command))
+                    wrapper)))))
+
+(defun seance--agy-settings ()
+  "Return the --settings JSON that gives the Antigravity CLI seance's status line.
+It wraps the statusLine command in the user's Antigravity settings, if
+any.  Without one, the CLI's own status line stays, with seance's empty
+one below it."
+  (let* ((file (expand-file-name "~/.gemini/antigravity-cli/settings.json"))
+         (statusline (alist-get 'statusLine (seance--read-json-file file))))
+    (json-serialize
+     `((statusLine . ,(seance--statusline-setting
+                       (and (consp statusline) statusline)
+                       '((stack_with_default . t)))))
+     :null-object :null :false-object :false)))
+
 (defun seance--claude-statusline (directory)
   "Return the statusLine setting Claude Code would use in DIRECTORY.
 Looks in the project's local and shared settings, then the user's, and
@@ -855,25 +924,17 @@ returns the first statusLine found as an alist, or nil."
 The status line command becomes bin/seance-statusline, given the
 command from the user's own statusLine setting, if any, to run.  The
 setting's other keys, such as padding, are kept."
-  (let* ((statusline (seance--claude-statusline directory))
-         (command (alist-get 'command statusline))
-         (wrapper (shell-quote-argument
-                   (expand-file-name "bin/seance-statusline" seance--root))))
-    (json-serialize
-     `((statusLine
-        . ((type . "command")
-           ,@(seq-remove (lambda (entry) (memq (car entry) '(type command)))
-                         statusline)
-           (command . ,(if (and (stringp command) (not (string-empty-p command)))
-                           (concat wrapper " " (shell-quote-argument command))
-                         wrapper)))))
-     :null-object :null :false-object :false)))
+  (json-serialize
+   `((statusLine . ,(seance--statusline-setting
+                     (seance--claude-statusline directory))))
+   :null-object :null :false-object :false))
 
 (defun seance--integration-args (program &optional directory)
   "Return arguments that load seance's integration into PROGRAM.
-PROGRAM is matched by its file name: claude or pi.  DIRECTORY is where
-it will run, used to find Claude Code's project settings.  Returns nil
-for other programs, or when the integration files are missing."
+PROGRAM is matched by its file name: claude, pi, or agy for the
+Antigravity CLI.  DIRECTORY is where it will run, used to find Claude
+Code's project settings.  Returns nil for other programs, or when the
+integration files are missing."
   (let ((plugin (expand-file-name ".claude-plugin/plugin.json" seance--root))
         (extension (expand-file-name "pi/seance.ts" seance--root)))
     (pcase (file-name-nondirectory program)
@@ -884,7 +945,9 @@ for other programs, or when the integration files are missing."
                                      (seance--claude-settings
                                       (or directory default-directory)))))))
       ("pi" (when (file-exists-p extension)
-              (list "-e" extension))))))
+              (list "-e" extension)))
+      ((or "agy" "antigravity")
+       (list "--settings" (seance--agy-settings))))))
 
 (defvar seance--agent-history nil
   "Minibuffer history of agent names for `seance-launch'.")
@@ -1035,7 +1098,9 @@ the agent and \\[seance-transcript-refresh] rereads the conversation."
   :lighter " Transcript")
 
 (defconst seance--tool-input-keys
-  '(command file_path path pattern url query description prompt skill)
+  '(command file_path path pattern url query description prompt skill
+            CommandLine AbsolutePath TargetFile Path DirectoryPath SearchPath
+            Query Url Pattern toolSummary)
   "Tool inputs that best describe a tool call, most telling first.")
 
 (defun seance--read-json-lines (file &optional regexp)
@@ -1150,17 +1215,67 @@ See `seance--insert-transcript' for the items."
                               items))))))))
     (nreverse items)))
 
-(defun seance--pi-session-p (file)
-  "Return non-nil if FILE is a Pi session, which starts with a header."
+(defun seance--agy-argument (value)
+  "Return Antigravity tool argument VALUE decoded.
+The transcript holds each argument as JSON in a string, such as
+\"\\\"make test\\\"\", so decode the string when it parses."
+  (or (and (stringp value)
+           (ignore-errors (json-parse-string value :null-object nil
+                                             :false-object nil)))
+      value))
+
+(defun seance--agy-prompt (content)
+  "Return what the user wrote in Antigravity user input CONTENT, or nil.
+The CLI wraps it in <USER_REQUEST> and adds metadata after it."
+  (when (stringp content)
+    (let* ((open "<USER_REQUEST>")
+           (start (string-search open content))
+           (end (and start (string-search "</USER_REQUEST>" content start))))
+      (seance--transcript-prompt
+       (if end
+           (substring content (+ start (length open)) end)
+         content)))))
+
+(defun seance--agy-transcript (file)
+  "Return the conversation in Antigravity CLI transcript FILE as items.
+See `seance--insert-transcript' for the items.  Each line is a step;
+tool output and other steps are left out."
+  (let ((items nil))
+    (dolist (step (seance--read-json-lines
+                   file "\"type\":\"\\(?:USER_INPUT\\|PLANNER_RESPONSE\\)\""))
+      (pcase (alist-get 'type step)
+        ("USER_INPUT"
+         (when-let* ((prompt (seance--agy-prompt (alist-get 'content step))))
+           (push (list 'prompt prompt) items)))
+        ("PLANNER_RESPONSE"
+         (let ((text (alist-get 'content step)))
+           (when (stringp text)
+             (push (list 'text text) items)))
+         (dolist (call (alist-get 'tool_calls step))
+           (push (list 'tool (alist-get 'name call)
+                       (mapcar (lambda (arg)
+                                 (cons (car arg) (seance--agy-argument (cdr arg))))
+                               (alist-get 'args call)))
+                 items))))
+      (when (member (alist-get 'status step) '("CANCELED" "CANCELLED"))
+        (push '(note "Interrupted") items)))
+    (nreverse items)))
+
+(defun seance--transcript-kind (file)
+  "Return which agent wrote transcript FILE: claude, pi or agy.
+Pi sessions start with a header and Antigravity steps with an index."
   (with-temp-buffer
     (insert-file-contents file nil 0 200)
-    (looking-at-p "{\"type\":\"session\"")))
+    (cond ((looking-at-p "{\"type\":\"session\"") 'pi)
+          ((looking-at-p "{\"step_index\"") 'agy)
+          (t 'claude))))
 
 (defun seance--transcript (file)
   "Return (AGENT . ITEMS): who replies in transcript FILE, and what was said."
-  (if (seance--pi-session-p file)
-      (cons "Pi" (seance--pi-transcript file))
-    (cons "Claude" (seance--claude-transcript file))))
+  (pcase (seance--transcript-kind file)
+    ('pi (cons "Pi" (seance--pi-transcript file)))
+    ('agy (cons "Antigravity" (seance--agy-transcript file)))
+    (_ (cons "Claude" (seance--claude-transcript file)))))
 
 (defun seance--tool-summary (name input)
   "Return a one-line summary of a call to tool NAME with INPUT, an alist."
@@ -1212,12 +1327,26 @@ item."
     (when (eq last 'tool)
       (insert "\n"))))
 
+(defun seance--agy-transcript-path (file)
+  "Return where Antigravity CLI transcript FILE really is.
+The CLI's status line names the Antigravity app's data directory,
+~/.gemini/antigravity, rather than its own, ~/.gemini/antigravity-cli.
+Return FILE in the CLI's directory when it is only there."
+  (let ((cli (and (stringp file)
+                  (replace-regexp-in-string "/\\.gemini/antigravity/brain/"
+                                            "/.gemini/antigravity-cli/brain/"
+                                            file t t))))
+    (if (and cli (not (equal cli file))
+             (not (file-exists-p file)) (file-exists-p cli))
+        cli
+      file)))
+
 (defun seance--transcript-file (buffer)
   "Return the transcript file of the agent in BUFFER.
 Signal a `user-error' if it is not an agent or has none yet."
   (let* ((agent (or (seance--buffer-agent buffer)
                     (user-error "%s is not a seance agent" (buffer-name buffer))))
-         (file (seance-agent-transcript agent)))
+         (file (seance--agy-transcript-path (seance-agent-transcript agent))))
     (unless (and (stringp file) (seance--safe-file-p file))
       (user-error "No transcript for %s yet" (buffer-name buffer)))
     file))
@@ -1272,15 +1401,16 @@ Point stays where it was, or at the end if it was there."
 
 (defcustom seance-transcript-with-prompt t
   "Whether to show an agent's transcript while you edit its prompt.
-Claude Code's and Pi's Ctrl+G open the prompt in $EDITOR.  When that is
-emacsclient and you pressed Ctrl+G in an agent's buffer, the agent's
-transcript shows above the prompt until you finish with `server-edit'.
+Claude Code's, Pi's and the Antigravity CLI's Ctrl+G open the prompt
+in $EDITOR.  When that is emacsclient and you pressed Ctrl+G in an
+agent's buffer, the agent's transcript shows above the prompt until
+you finish with `server-edit'.
 Either way, `seance-transcript-toggle' in the prompt shows or hides it."
   :type 'boolean)
 
 (defconst seance--prompt-file-regexp
-  "/\\(?:claude-prompt-[^/]*\\.md\\|pi-editor-[^/]*/prompt\\.md\\)\\'"
-  "Matches the file Claude Code's or Pi's Ctrl+G opens in the editor.")
+  "/\\(?:claude-prompt-[^/]*\\.md\\|pi-editor-[^/]*/prompt\\.md\\|jetski-prompt-[^/]*\\.txt\\)\\'"
+  "Matches the file Claude Code's, Pi's or Antigravity's Ctrl+G opens.")
 
 (defvar-local seance--prompt-source nil
   "The agent buffer whose prompt this buffer edits.")
@@ -1339,10 +1469,10 @@ Runs from `server-done-hook', also when the prompt buffer is killed."
 ;;;###autoload
 (defun seance-transcript-toggle ()
   "Switch between an agent's terminal and its conversation as Markdown.
-In an agent buffer, read the agent's Claude Code or Pi transcript into a
-read-only buffer and show it at the end, in the same window.  In that
-transcript buffer, go back to the agent.  In a prompt opened by Claude
-Code's or Pi's Ctrl+G, show or hide the transcript above it."
+In an agent buffer, read the agent's Claude Code, Pi or Antigravity
+transcript into a read-only buffer and show it at the end, in the same
+window.  In that transcript buffer, go back to the agent.  In a prompt
+opened by the agent's Ctrl+G, show or hide the transcript above it."
   (interactive)
   (cond
    (seance--prompt-source

@@ -1,10 +1,12 @@
 #!/bin/sh
-# Claude Code status line command for seance.
+# Claude Code and Antigravity CLI status line command for seance.
 #
 # Runs the status line command given as the first argument, if any, so
 # the status line looks as it did, then reports the model and how much
-# of the context window is used to Emacs.  Does nothing more outside a
-# terminal that seance tagged with SEANCE_ID.  See README.md.
+# of the context window is used to Emacs.  Antigravity has no hook for
+# permission prompts, so for it this also reports what the agent is
+# doing, and seance takes its status from that.  Does nothing more
+# outside a terminal that seance tagged with SEANCE_ID.  See README.md.
 set -u
 
 input=$(cat)
@@ -19,8 +21,11 @@ case "${SEANCE_ID:-}" in '' | *[!0-9]*) exit 0 ;; esac
 command -v jq >/dev/null 2>&1 || exit 0
 
 # One jq run: the session ID on the first line, the report on the second.
-parsed=$(printf '%s\n' "$input" | jq -r '
-  (.session_id // "" | gsub("[^A-Za-z0-9-]"; "")),
+# Antigravity runs this through sh -c, which execs it, so the parent is
+# the agent itself.  Its process ID tells it apart from agents it runs.
+parsed=$(printf '%s\n' "$input" | jq -r --arg ppid "$PPID" '
+  . as $input
+  | (.session_id // "" | gsub("[^A-Za-z0-9-]"; "")),
   ((.context_window // {}) as $c
   | ($c.current_usage // {}
      | (.input_tokens // 0) + (.cache_creation_input_tokens // 0)
@@ -30,6 +35,17 @@ parsed=$(printf '%s\n' "$input" | jq -r '
      model_name: (.model.display_name // .model.id // null),
      context_tokens: $tokens,
      context_percent: (if $tokens then $c.used_percentage else null end)}
+   + if $input.product == "antigravity" then
+       ($input.tool_confirmation_pending == true) as $pending
+       | {hook_event_name: "AgyState",
+          agent_state: ($input.agent_state // null),
+          tool_confirmation_pending: $pending,
+          message: (if $pending then "Waiting for tool approval" else null end),
+          title: ($input.conversation_title // null),
+          cwd: ($input.cwd // null),
+          transcript_path: ($input.transcript_path // null),
+          pid: ($ppid | tonumber? // null)}
+     else {} end
    | tojson)
 ') || exit 0
 session=${parsed%%
