@@ -1,7 +1,7 @@
 # seance
 
-A status board for Claude Code, Pi and Antigravity CLI (`agy`) agents
-running in
+A status board for Claude Code, Codex, Pi and Antigravity CLI (`agy`)
+agents running in
 [ghostel](https://github.com/dakra/ghostel) buffers. Agents report to
 Emacs through hooks and `emacsclient`. There's nothing else to run.
 
@@ -27,8 +27,8 @@ Emacs through hooks and `emacsclient`. There's nothing else to run.
   conversation as read-only Markdown. Prompts are headings and tool calls
   are one line each. Thinking and tool output are left out. `q` goes back
   to the agent and `g` rereads the conversation. For Pi it follows the
-  branch you're on. Antigravity's transcript is there once you've sent
-  the first prompt.
+  branch you're on. Antigravity's and Codex's transcripts are there once
+  you've sent the first prompt.
 
 The mode line shows `[2 blocked, 1 done]` when agents need you. You also
 get a message when an agent you're not looking at blocks or finishes. A
@@ -85,7 +85,12 @@ terminals opened after it's turned on.
 
 Agents started with `seance-launch` need no other setup. Claude Code gets
 this repo as a plugin and `bin/seance-statusline` as its status line, for
-that session only. Pi gets `pi/seance.ts`. Antigravity gets
+that session only. Codex gets `bin/seance-hook` as its hooks through `-c`.
+Codex runs a hook only once you've trusted it, so the first time it says
+"Hooks need review" for seance's 8 hooks: review them, or pick "Trust all
+and continue". It remembers, until the hooks change. `/hooks` in Codex
+shows them again.
+Pi gets `pi/seance.ts`. Antigravity gets
 `bin/seance-statusline` as its status line through `--settings`, wrapping
 yours from `~/.gemini/antigravity-cli/settings.json` if you have one.
 
@@ -114,6 +119,24 @@ own status line command, if you have one:
 }
 ```
 
+For Codex, add the hooks to `~/.codex/hooks.json`, then trust them in
+`/hooks`. Start Codex with `--no-daemon` (see [How it works](#how-it-works)).
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{"hooks": [{"type": "command", "command": "~/projects/seance/bin/seance-hook codex"}]}],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "~/projects/seance/bin/seance-hook codex"}]}],
+    "PermissionRequest": [{"hooks": [{"type": "command", "command": "~/projects/seance/bin/seance-hook codex"}]}],
+    "PostToolUse": [{"hooks": [{"type": "command", "command": "~/projects/seance/bin/seance-hook codex"}]}],
+    "PostModelRequest": [{"hooks": [{"type": "command", "command": "~/projects/seance/bin/seance-hook codex", "async": true}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "~/projects/seance/bin/seance-hook codex"}]}],
+    "Interrupt": [{"hooks": [{"type": "command", "command": "~/projects/seance/bin/seance-hook codex", "timeout": 3}]}],
+    "SessionEnd": [{"hooks": [{"type": "command", "command": "~/projects/seance/bin/seance-hook codex", "timeout": 3}]}]
+  }
+}
+```
+
 Antigravity reports only through its status line, so for `agy` that's
 the whole integration. Add this to `~/.gemini/antigravity-cli/settings.json`.
 `stack_with_default` keeps agy's own status line. If you have a status line
@@ -130,8 +153,8 @@ command of your own, pass it as above instead.
 ## Options
 
 - `seance-agent-commands`: agents `seance-launch` offers, as
-  `(NAME PROGRAM ARGS...)`. Default `claude`, `pi` and `agy`. Run without a
-  shell, so the program must be on `exec-path`.
+  `(NAME PROGRAM ARGS...)`. Default `claude`, `codex`, `pi` and `agy`.
+  Run without a shell, so the program must be on `exec-path`.
 - `seance-launch-ask-name`: always ask for a name. Default nil.
 - `seance-load-integrations`: pass the plugin and extension flags when
   launching. Default t.
@@ -158,17 +181,18 @@ JSON)'`. Outside a seance terminal there's no ID, so the hook exits
 straight away. It always exits 0 and times out after 5 seconds, so a
 missing Emacs never holds up the agent.
 
-| Hook event           | Status                                      |
-|----------------------|---------------------------------------------|
-| `SessionStart`       | idle                                        |
-| `UserPromptSubmit`   | working                                     |
-| `PostToolUse`        | working                                     |
-| `PostToolUseFailure` | working                                     |
-| `Notification`       | blocked, if it's asking for permission      |
-| `Stop`               | done                                        |
-| `StopFailure`        | done                                        |
-| `Interrupt` (Pi)     | idle                                        |
-| `SessionEnd`         | removed, except after `/clear` or `/resume` |
+| Hook event                  | Status                                      |
+|-----------------------------|---------------------------------------------|
+| `SessionStart`              | idle                                        |
+| `UserPromptSubmit`          | working                                     |
+| `PostToolUse`               | working                                     |
+| `PostToolUseFailure`        | working                                     |
+| `Notification`              | blocked, if it's asking for permission      |
+| `PermissionRequest` (Codex) | blocked                                     |
+| `Stop`                      | done                                        |
+| `StopFailure`               | done                                        |
+| `Interrupt` (Pi, Codex)     | idle                                        |
+| `SessionEnd`                | removed, except after `/clear` or `/resume` |
 
 Claude Code has no hook for interrupts, so seance also watches your keys.
 Esc or C-c marks the agent idle, and any other key marks a blocked agent
@@ -179,6 +203,13 @@ until you send it something.
 A `claude -p` started by an agent inherits its ID. Reports carry the
 process ID, so Emacs ignores the child while the agent itself is running.
 
+Codex can run sessions in a shared background server, which a Codex in
+another terminal may have started. That server wouldn't have this
+terminal's `SEANCE_ID` to give the hooks, so `seance-launch` starts Codex
+with `--no-daemon`. Codex's process ID comes from the hook's parent.
+Codex sets the terminal title to its directory, so its Title column stays
+blank unless a permission prompt is showing.
+
 Antigravity has hooks, but none for permission prompts, and seance
 can't load them for one session. Instead `bin/seance-statusline` reports
 the agent state from agy's status line: working while it's busy, blocked
@@ -188,9 +219,11 @@ show as working. Antigravity has no session end either, so an agent you
 quit stays on the board until you kill its buffer. It sets no terminal
 title, so the Title column shows its conversation title instead.
 
-Hooks don't include the model or context use. For Claude Code these come
-from `bin/seance-statusline`, which forwards them to Emacs and then runs
-your own status line. For Pi, `pi/seance.ts` reads them after each turn.
+Claude Code's hooks don't include the model or context use. For Claude
+Code these come from `bin/seance-statusline`, which forwards them to Emacs
+and then runs your own status line. For Pi, `pi/seance.ts` reads them
+after each turn. For Codex, `bin/seance-hook` takes them from each model
+request, using Codex's model cache for the model's name and context window.
 Both columns are blank until the first reply and just after a compaction.
 
 ## Development

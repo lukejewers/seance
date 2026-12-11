@@ -1,10 +1,55 @@
 #!/bin/sh
-# Claude Code hook, also run by pi/seance.ts, for seance.
+# Claude Code and Codex hook, also run by pi/seance.ts, for seance.
 #
 # Passes the fields of the hook input that the board uses to Emacs, and
-# nothing else.  Always exits 0 and prints nothing, as Claude Code adds
-# the output of some hooks to the conversation.  See README.md.
-exec "$(dirname "$0")/seance-send" '
-  {hook_event_name, notification_type, message, cwd, agent_id, reason, transcript_path}
-    + with_entries(select(.key | IN("model_name", "context_tokens", "context_percent", "pid")))
-' >/dev/null
+# nothing else.  Always exits 0 and prints nothing, as Claude Code and
+# Codex add the output of some hooks to the conversation.  See README.md.
+#
+# Usage: seance-hook [codex]
+#
+# With codex, the input is a Codex hook's: the model is named by its
+# slug, which Codex's model cache turns into a display name and context
+# window, and the process ID that tells the agent apart from agents it
+# runs is this hook's parent, Codex itself.
+set -u
+send="$(dirname "$0")/seance-send"
+
+if [ "${1:-}" != codex ]; then
+  exec "$send" '
+    {hook_event_name, notification_type, message, cwd, agent_id, reason, transcript_path}
+      + with_entries(select(.key | IN("model_name", "context_tokens", "context_percent", "pid")))
+  ' >/dev/null
+fi
+
+cache="${CODEX_HOME:-$HOME/.codex}/models_cache.json"
+[ -f "$cache" ] && [ -r "$cache" ] || cache=/dev/null
+
+# A cache Codex is rewriting may not parse, which costs only the model's
+# display name and context window.  Subagents report under the main
+# session with an agent_id: their tool calls count as the agent working,
+# but their model and context use are not the agent's.  Context use is
+# the last model request's tokens, out of the window Codex itself allows
+# the model.
+exec "$send" '
+  (.model // null) as $slug
+  | (($cache | try fromjson catch {}) | .models? // []
+     | map(select(.slug == $slug)) | .[0]) as $info
+  | (.agent_id // null) as $subagent
+  | {hook_event_name, cwd, agent_id, reason, transcript_path,
+     pid: ($ppid | tonumber? // null)}
+  + if $subagent or ($slug | not) then {}
+    else {model_name: ($info.display_name // $slug)} end
+  + if .hook_event_name == "PermissionRequest" then
+      ((.tool_input | objects) // {}) as $input
+      | {message: (($input.description | strings)
+                   // "Approve \(($input.command | strings) // .tool_name // "a tool call")")}
+    elif .hook_event_name == "PostModelRequest" and ($subagent | not)
+         and (.kind // "sampling") == "sampling" and .token_usage then
+      (.token_usage.total_tokens // null) as $tokens
+      | (($info.context_window // 0) * ($info.effective_context_window_percent // 100)
+         / 100) as $window
+      | {context_tokens: $tokens,
+         context_percent: (if $tokens and $window > 0
+                           then $tokens * 100 / $window else null end)}
+    else {} end
+' --rawfile cache "$cache" --arg ppid "$PPID" >/dev/null 2>&1

@@ -7,10 +7,11 @@
 
 ;;; Commentary:
 
-;; Tracks Claude Code, Pi and Antigravity CLI sessions running in ghostel
-;; buffers.  Each ghostel terminal gets a SEANCE_ID environment variable
-;; when it spawns.  Claude Code hooks run bin/seance-hook, which reports
-;; lifecycle events back to Emacs with emacsclient.  Antigravity
+;; Tracks Claude Code, Codex, Pi and Antigravity CLI sessions running in
+;; ghostel buffers.  Each ghostel terminal gets a SEANCE_ID environment
+;; variable when it spawns.  Claude Code and Codex hooks run
+;; bin/seance-hook, which reports lifecycle events back to Emacs with
+;; emacsclient.  Antigravity
 ;; reports through its status line, bin/seance-statusline.  Agents show
 ;; up in a board buffer, a mode-line lighter and notifications.  See
 ;; README.md.
@@ -64,6 +65,7 @@ redraws only when an agent reports something."
   :type 'boolean)
 
 (defcustom seance-agent-commands '(("claude" "claude")
+                                   ("codex" "codex")
                                    ("pi" "pi")
                                    ("agy" "agy"))
   "Agents `seance-launch' can start.
@@ -75,9 +77,11 @@ Each element is (NAME PROGRAM ARGS...).  PROGRAM is looked up in
 (defcustom seance-load-integrations t
   "Whether `seance-launch' loads seance's agent integrations itself.
 When non-nil, Claude Code gets this checkout as a plugin with
---plugin-dir, Pi gets pi/seance.ts with -e and the Antigravity CLI
-gets bin/seance-statusline as its status line with --settings, so
-launched agents report to the board without installing anything.
+--plugin-dir, Codex gets bin/seance-hook as its hooks with -c, Pi gets
+pi/seance.ts with -e and the Antigravity CLI gets bin/seance-statusline
+as its status line with --settings, so launched agents report to the
+board without installing anything.  Codex runs a hook only once you
+have trusted it, which it asks about the first time.
 Turn this off if you have installed the integrations and do not want
 them loaded twice."
   :type 'boolean)
@@ -155,7 +159,7 @@ to idle means it has finished.  nil leaves the status as it is."
 
 (defun seance--event-status (event &optional previous)
   "Return the status implied by hook EVENT, or nil to ignore it.
-EVENT is an alist parsed from Claude Code hook input, or from the
+EVENT is an alist parsed from Claude Code or Codex hook input, or from the
 Antigravity CLI's status line, which needs PREVIOUS, the agent's
 status before EVENT.  The status `ended' means the session is over."
   (pcase (alist-get 'hook_event_name event)
@@ -164,6 +168,7 @@ status before EVENT.  The status `ended' means the session is over."
     ("UserPromptSubmit" 'working)
     ((or "PostToolUse" "PostToolUseFailure")
      (unless (alist-get 'agent_id event) 'working))
+    ("PermissionRequest" 'blocked)
     ("Notification" (and (member (alist-get 'notification_type event)
                                  seance--blocking-notifications)
                          'blocked))
@@ -404,12 +409,15 @@ session has a name, so this returns NAME or \"\"."
 
 (defun seance--agent-title (agent)
   "Return the terminal title of AGENT's buffer, or the empty string.
-The Antigravity CLI sets no terminal title, so without one this is
-the conversation title the agent reported, if any."
+The Antigravity CLI sets no terminal title, and Codex's is only the
+name of its directory, so without one this is the conversation title
+the agent reported, if any."
   (let ((title (seance--clean-title
                 (seance--display-text (with-current-buffer (seance-agent-buffer agent)
                                         (and (boundp 'ghostel-title) ghostel-title))))))
-    (if (string-empty-p title)
+    (if (or (string-empty-p title)
+            (equal title (file-name-nondirectory
+                          (directory-file-name (seance--agent-directory agent)))))
         (or (seance-agent-title agent) "")
       title)))
 
@@ -929,9 +937,42 @@ setting's other keys, such as padding, are kept."
                      (seance--claude-statusline directory))))
    :null-object :null :false-object :false))
 
+(defconst seance--codex-hooks
+  '(("SessionStart") ("UserPromptSubmit") ("PermissionRequest")
+    ("PostToolUse") ("PostModelRequest" . "async=true") ("Stop")
+    ;; Codex waits at most 1 second for these unless told otherwise.
+    ("Interrupt" . "timeout=3") ("SessionEnd" . "timeout=3"))
+  "Codex hook events that report to seance, each with extra handler settings.
+PostModelRequest only brings the context use, so it need not hold up
+the agent.")
+
+(defun seance--toml-string (string)
+  "Return STRING as a TOML basic string."
+  ;; JSON's string escapes are all valid in TOML.
+  (substring (json-serialize (vector string)) 1 -1))
+
+(defun seance--codex-args ()
+  "Return the arguments that give Codex bin/seance-hook as its hooks.
+The hooks go in as -c config overrides, for this session only.  Codex
+runs them only once you have trusted them, which it asks about when
+it starts and then remembers.  --no-daemon keeps the session out of Codex's
+shared background server: one started in another terminal would run
+the hooks without this terminal's SEANCE_ID."
+  (let ((command (seance--toml-string
+                  (concat (shell-quote-argument
+                           (expand-file-name "bin/seance-hook" seance--root))
+                          " codex"))))
+    (cons "--no-daemon"
+          (mapcan (lambda (hook)
+                    (list "-c"
+                          (format "hooks.%s=[{hooks=[{type=\"command\",command=%s%s}]}]"
+                                  (car hook) command
+                                  (if (cdr hook) (concat "," (cdr hook)) ""))))
+                  seance--codex-hooks))))
+
 (defun seance--integration-args (program &optional directory)
   "Return arguments that load seance's integration into PROGRAM.
-PROGRAM is matched by its file name: claude, pi, or agy for the
+PROGRAM is matched by its file name: claude, codex, pi, or agy for the
 Antigravity CLI.  DIRECTORY is where it will run, used to find Claude
 Code's project settings.  Returns nil for other programs, or when the
 integration files are missing."
@@ -944,6 +985,7 @@ integration files are missing."
                                (list "--settings"
                                      (seance--claude-settings
                                       (or directory default-directory)))))))
+      ("codex" (seance--codex-args))
       ("pi" (when (file-exists-p extension)
               (list "-e" extension)))
       ((or "agy" "antigravity")
@@ -1100,7 +1142,7 @@ the agent and \\[seance-transcript-refresh] rereads the conversation."
 (defconst seance--tool-input-keys
   '(command file_path path pattern url query description prompt skill
             CommandLine AbsolutePath TargetFile Path DirectoryPath SearchPath
-            Query Url Pattern toolSummary)
+            Query Url Pattern toolSummary paths)
   "Tool inputs that best describe a tool call, most telling first.")
 
 (defun seance--read-json-lines (file &optional regexp)
@@ -1167,6 +1209,10 @@ See `seance--insert-transcript' for the items."
                                    items)))))))))
     (nreverse items)))
 
+(defun seance--error-note (text)
+  "Return the transcript note for an error, with message TEXT if a string."
+  (list 'note (if (stringp text) (concat "Error: " text) "Error")))
+
 (defun seance--pi-branch (entries)
   "Return the entries on the current branch of Pi session ENTRIES.
 Pi keeps every branch of a session in one file, linked by parentId,
@@ -1207,11 +1253,7 @@ See `seance--insert-transcript' for the items."
                                    items))))
              (pcase (alist-get 'stopReason message)
                ("aborted" (push '(note "Interrupted") items))
-               ("error" (push (list 'note
-                                    (concat "Error"
-                                            (when-let* ((text (alist-get 'errorMessage
-                                                                         message)))
-                                              (concat ": " text))))
+               ("error" (push (seance--error-note (alist-get 'errorMessage message))
                               items))))))))
     (nreverse items)))
 
@@ -1261,13 +1303,68 @@ tool output and other steps are left out."
         (push '(note "Interrupted") items)))
     (nreverse items)))
 
+(defun seance--codex-command (command)
+  "Return Codex COMMAND, a string or a list of arguments, as one string.
+Codex runs commands through a shell, as (\"/bin/zsh\" \"-lc\" SCRIPT),
+so that gives SCRIPT."
+  (cond ((stringp command) command)
+        ((and (= (length command) 3)
+              (member (nth 1 command) '("-c" "-lc")))
+         (nth 2 command))
+        (t (combine-and-quote-strings (seq-filter #'stringp command)))))
+
+(defun seance--codex-item (item)
+  "Return the transcript item for Codex thread ITEM, or nil to leave it out.
+See `seance--insert-transcript' for the items."
+  (pcase (alist-get 'type item)
+    ("UserMessage"
+     (when-let* ((prompt (seance--transcript-prompt (alist-get 'content item))))
+       (list 'prompt prompt)))
+    ("AgentMessage"
+     (list 'text (mapconcat (lambda (block)
+                              (if (member (alist-get 'type block) '("Text" "text"))
+                                  (or (alist-get 'text block) "")
+                                ""))
+                            (alist-get 'content item) "\n\n")))
+    ("CommandExecution"
+     (list 'tool "Shell"
+           `((command . ,(seance--codex-command (alist-get 'command item))))))
+    ("FileChange"
+     (list 'tool "Edit"
+           `((paths . ,(mapconcat (lambda (change)
+                                    (abbreviate-file-name (symbol-name (car change))))
+                                  (alist-get 'changes item) ", ")))))
+    ("McpToolCall"
+     (list 'tool (or (alist-get 'tool item) "MCP") (alist-get 'arguments item)))
+    ("WebSearch" (list 'tool "WebSearch" item))))
+
+(defun seance--codex-transcript (file)
+  "Return the conversation in Codex rollout FILE as items.
+See `seance--insert-transcript' for the items.  Codex records each
+finished prompt, reply and tool call as an item_completed event;
+tool output, reasoning and the model's raw input are left out."
+  (let ((items nil))
+    (dolist (line (seance--read-json-lines
+                   file "\"type\":\"\\(?:item_completed\\|turn_aborted\\|error\\)\""))
+      (let ((event (alist-get 'payload line)))
+        (when (equal (alist-get 'type line) "event_msg")
+          (pcase (alist-get 'type event)
+            ("item_completed"
+             (when-let* ((item (seance--codex-item (alist-get 'item event))))
+               (push item items)))
+            ("turn_aborted" (push '(note "Interrupted") items))
+            ("error" (push (seance--error-note (alist-get 'message event)) items))))))
+    (nreverse items)))
+
 (defun seance--transcript-kind (file)
-  "Return which agent wrote transcript FILE: claude, pi or agy.
-Pi sessions start with a header and Antigravity steps with an index."
+  "Return which agent wrote transcript FILE: claude, codex, pi or agy.
+Pi sessions start with a header, Codex rollouts with session metadata
+and Antigravity steps with an index."
   (with-temp-buffer
     (insert-file-contents file nil 0 200)
     (cond ((looking-at-p "{\"type\":\"session\"") 'pi)
           ((looking-at-p "{\"step_index\"") 'agy)
+          ((re-search-forward "\\`{[^{]*\"type\":\"session_meta\"" nil t) 'codex)
           (t 'claude))))
 
 (defun seance--transcript (file)
@@ -1275,6 +1372,7 @@ Pi sessions start with a header and Antigravity steps with an index."
   (pcase (seance--transcript-kind file)
     ('pi (cons "Pi" (seance--pi-transcript file)))
     ('agy (cons "Antigravity" (seance--agy-transcript file)))
+    ('codex (cons "Codex" (seance--codex-transcript file)))
     (_ (cons "Claude" (seance--claude-transcript file)))))
 
 (defun seance--tool-summary (name input)
@@ -1401,7 +1499,7 @@ Point stays where it was, or at the end if it was there."
 
 (defcustom seance-transcript-with-prompt t
   "Whether to show an agent's transcript while you edit its prompt.
-Claude Code's, Pi's and the Antigravity CLI's Ctrl+G open the prompt
+Claude Code's, Codex's, Pi's and the Antigravity CLI's Ctrl+G open the prompt
 in $EDITOR.  When that is emacsclient and you pressed Ctrl+G in an
 agent's buffer, the agent's transcript shows above the prompt until
 you finish with `server-edit'.
@@ -1409,8 +1507,8 @@ Either way, `seance-transcript-toggle' in the prompt shows or hides it."
   :type 'boolean)
 
 (defconst seance--prompt-file-regexp
-  "/\\(?:claude-prompt-[^/]*\\.md\\|pi-editor-[^/]*/prompt\\.md\\|jetski-prompt-[^/]*\\.txt\\)\\'"
-  "Matches the file Claude Code's, Pi's or Antigravity's Ctrl+G opens.")
+  "/\\(?:claude-prompt-[^/]*\\.md\\|\\.codex/editor/[^/]*\\.md\\|pi-editor-[^/]*/prompt\\.md\\|jetski-prompt-[^/]*\\.txt\\)\\'"
+  "Matches the file Claude Code's, Codex's, Pi's or Antigravity's Ctrl+G opens.")
 
 (defvar-local seance--prompt-source nil
   "The agent buffer whose prompt this buffer edits.")
@@ -1469,10 +1567,11 @@ Runs from `server-done-hook', also when the prompt buffer is killed."
 ;;;###autoload
 (defun seance-transcript-toggle ()
   "Switch between an agent's terminal and its conversation as Markdown.
-In an agent buffer, read the agent's Claude Code, Pi or Antigravity
-transcript into a read-only buffer and show it at the end, in the same
-window.  In that transcript buffer, go back to the agent.  In a prompt
-opened by the agent's Ctrl+G, show or hide the transcript above it."
+In an agent buffer, read the agent's Claude Code, Codex, Pi or
+Antigravity transcript into a read-only buffer and show it at the end,
+in the same window.  In that transcript buffer, go back to the agent.
+In a prompt opened by the agent's Ctrl+G, show or hide the transcript
+above it."
   (interactive)
   (cond
    (seance--prompt-source

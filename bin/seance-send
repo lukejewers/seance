@@ -1,16 +1,17 @@
 #!/bin/sh
 # Report to the seance board in Emacs.
 #
-# Usage: seance-send FILTER
+# Usage: seance-send FILTER [JQ-OPTION...]
 #
-# Applies the jq FILTER to the JSON on stdin and passes the result to
+# Applies the jq FILTER, given any JQ-OPTIONs such as --arg, to the JSON
+# on stdin and passes the result to
 # (seance-report SEANCE_ID JSON) through emacsclient, then prints what
 # Emacs returned.  The result's pid, which tells the agent apart from
 # agents it runs itself, defaults to CLAUDE_PID: the process ID that
-# Claude Code gives its hooks and status line.  Both values reach
-# Emacs as string literals, never as code.  Does nothing outside a terminal that seance tagged with a
-# numeric SEANCE_ID, and gives up after 5 seconds, so a missing Emacs
-# server never holds up the agent.
+# Claude Code gives its hooks and status line.  Both values reach Emacs
+# as string literals, never as code.  Does nothing outside a terminal
+# that seance tagged with a numeric SEANCE_ID, and gives up after 5
+# seconds, so a missing Emacs server never holds up the agent.
 set -u
 
 case "${SEANCE_ID:-}" in
@@ -25,7 +26,9 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 0
 fi
 
-form=$(jq -r --arg id "$SEANCE_ID" "($1)"'
+filter=$1
+shift
+form=$(jq -r --arg id "$SEANCE_ID" "$@" "($filter)"'
   | .pid //= ($ENV.CLAUDE_PID // "" | tonumber? // null)
   | "(seance-report \($id | tojson) \(tojson | tojson))"') || exit 0
 

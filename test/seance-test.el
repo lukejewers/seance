@@ -64,6 +64,7 @@ BUFFERS is a symbol, or a list of them.  The first buffer is named
   (should (eq (seance--event-status '((hook_event_name . "Stop"))) 'done))
   (should (eq (seance--event-status '((hook_event_name . "StopFailure"))) 'done))
   (should (eq (seance--event-status '((hook_event_name . "Interrupt"))) 'idle))
+  (should (eq (seance--event-status '((hook_event_name . "PermissionRequest"))) 'blocked))
   (should (eq (seance--event-status '((hook_event_name . "SessionEnd"))) 'ended))
   (should (eq (seance--event-status '((hook_event_name . "SessionEnd")
                                       (reason . "prompt_input_exit")))
@@ -689,8 +690,8 @@ BUFFERS is a symbol, or a list of them.  The first buffer is named
   (should (equal (seance--format-age 7300) "2h"))
   (should (equal (seance--format-age 200000) "2d")))
 
-(defun seance-test-run-hook (env input)
-  "Run the hook script with ENV and stdin INPUT.
+(defun seance-test-run-hook (env input &rest args)
+  "Run the hook script with ENV, stdin INPUT and ARGS.
 Return its exit code and the form it passed to emacsclient."
   (let* ((dir (make-temp-file "seance" t))
          (capture (expand-file-name "eval" dir))
@@ -706,8 +707,8 @@ Return its exit code and the form it passed to emacsclient."
                   (append (list (concat "SEANCE_EMACSCLIENT=" client)) env process-environment))
                  (code (with-temp-buffer
                          (insert input)
-                         (call-process-region (point-min) (point-max) seance-test-hook
-                                              nil nil nil))))
+                         (apply #'call-process-region (point-min) (point-max) seance-test-hook
+                                              nil nil nil args))))
             (list code
                   (when (file-exists-p capture)
                     (with-temp-buffer
@@ -1676,5 +1677,223 @@ Next
   (should (string-match-p seance--prompt-file-regexp
                           "/var/folders/x/T/jetski-prompt-1174663245.txt"))
   (should-not (string-match-p seance--prompt-file-regexp "/tmp/jetski-prompt-1/notes.md")))
+
+;;; Codex
+
+(ert-deftest seance-test-codex-tracks-lifecycle ()
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "SessionStart" 'cwd "/tmp/project")
+    (should (eq (seance-test-status "1") 'idle))
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp/project")
+    (should (eq (seance-test-status "1") 'working))
+    (seance-test-report "1" 'hook_event_name "PermissionRequest" 'cwd "/tmp/project"
+                        'message "Approve git push")
+    (should (eq (seance-test-status "1") 'blocked))
+    (should (equal (seance-agent-message (gethash "1" seance--agents))
+                   "Approve git push"))
+    (seance-test-report "1" 'hook_event_name "PostToolUse" 'cwd "/tmp/project")
+    (should (eq (seance-test-status "1") 'working))
+    ;; Only the context use: the status stays.
+    (seance-test-report "1" 'hook_event_name "PostModelRequest" 'cwd "/tmp/project"
+                        'context_tokens 1200 'context_percent 4.6)
+    (should (eq (seance-test-status "1") 'working))
+    (should (equal (seance--format-context (gethash "1" seance--agents)) "1k 5%"))
+    (seance-test-report "1" 'hook_event_name "Interrupt" 'cwd "/tmp/project")
+    (should (eq (seance-test-status "1") 'idle))
+    (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp/project")
+    (seance-test-report "1" 'hook_event_name "Stop" 'cwd "/tmp/project")
+    (should (eq (seance-test-status "1") 'done))
+    ;; Codex's SessionEnd reason is always "other".
+    (seance-test-report "1" 'hook_event_name "SessionEnd" 'reason "other")
+    (should-not (gethash "1" seance--agents))
+    (should (buffer-live-p terminal))))
+
+(defun seance-test-run-codex-hook (input)
+  "Run the hook script for Codex with stdin INPUT, an alist.
+Codex's model cache knows one model.  Return the event passed to Emacs."
+  (let ((home (make-temp-file "seance-codex" t)))
+    (unwind-protect
+        (progn
+          (with-temp-file (expand-file-name "models_cache.json" home)
+            (insert (json-serialize
+                     '((models . [((slug . "gpt-test") (display_name . "GPT-Test")
+                                   (context_window . 200000)
+                                   (effective_context_window_percent . 95))])))))
+          (let ((form (nth 1 (seance-test-run-hook
+                              (list "SEANCE_ID=4" (concat "CODEX_HOME=" home))
+                              (json-serialize input) "codex"))))
+            (should (equal (nth 1 form) "4"))
+            (json-parse-string (nth 2 form) :object-type 'alist :null-object nil)))
+      (delete-directory home t))))
+
+(ert-deftest seance-test-hook-reports-codex-events ()
+  (let ((event (seance-test-run-codex-hook
+                '((hook_event_name . "PermissionRequest") (session_id . "s")
+                  (cwd . "/tmp/project") (model . "gpt-test") (turn_id . "t")
+                  (tool_name . "Bash") (tool_input . ((command . "git push")))
+                  (transcript_path . "/tmp/rollout.jsonl")))))
+    (should (equal (alist-get 'hook_event_name event) "PermissionRequest"))
+    (should (equal (alist-get 'model_name event) "GPT-Test"))
+    (should (equal (alist-get 'message event) "Approve git push"))
+    (should (equal (alist-get 'cwd event) "/tmp/project"))
+    (should (equal (alist-get 'transcript_path event) "/tmp/rollout.jsonl"))
+    (should (natnump (alist-get 'pid event)))
+    (should-not (assq 'tool_input event)))
+  ;; Codex's description of the call says it best.
+  (should (equal (alist-get 'message
+                            (seance-test-run-codex-hook
+                             '((hook_event_name . "PermissionRequest")
+                               (model . "gpt-test") (tool_name . "Bash")
+                               (tool_input . ((command . "git push")
+                                              (description . "Push to origin"))))))
+                 "Push to origin"))
+  ;; A tool input that is not an object names the tool instead.
+  (should (equal (alist-get 'message
+                            (seance-test-run-codex-hook
+                             '((hook_event_name . "PermissionRequest")
+                               (model . "gpt-test") (tool_name . "apply_patch")
+                               (tool_input . "*** Begin Patch"))))
+                 "Approve apply_patch"))
+  ;; A model missing from the cache keeps its slug.
+  (should (equal (alist-get 'model_name
+                            (seance-test-run-codex-hook
+                             '((hook_event_name . "Stop") (model . "gpt-new"))))
+                 "gpt-new")))
+
+(ert-deftest seance-test-hook-reports-codex-context ()
+  (let ((event (seance-test-run-codex-hook
+                '((hook_event_name . "PostModelRequest") (model . "gpt-test")
+                  (kind . "sampling") (status . "completed")
+                  (token_usage . ((input_tokens . 18000) (cached_input_tokens . 9000)
+                                  (output_tokens . 1000) (reasoning_output_tokens . 0)
+                                  (total_tokens . 19000)))))))
+    (should (equal (alist-get 'context_tokens event) 19000))
+    ;; Out of the 95% of the window Codex lets the model use.
+    (should (= (alist-get 'context_percent event) 10)))
+  ;; A subagent's model and context use are not the agent's.
+  (let ((event (seance-test-run-codex-hook
+                '((hook_event_name . "PostModelRequest") (model . "gpt-test")
+                  (agent_id . "a1") (kind . "sampling")
+                  (token_usage . ((total_tokens . 5)))))))
+    (should (equal (alist-get 'agent_id event) "a1"))
+    (should-not (assq 'model_name event))
+    (should-not (assq 'context_tokens event)))
+  ;; Nor is a compaction's.
+  (should-not (assq 'context_tokens
+                    (seance-test-run-codex-hook
+                     '((hook_event_name . "PostModelRequest") (model . "gpt-test")
+                       (kind . "foreground_compaction")
+                       (token_usage . ((total_tokens . 5))))))))
+
+(ert-deftest seance-test-codex-args ()
+  (let* ((args (seance--integration-args "/usr/local/bin/codex"))
+         (hook (concat (shell-quote-argument
+                        (expand-file-name "bin/seance-hook" seance--root))
+                       " codex"))
+         (overrides (seq-remove (lambda (arg) (equal arg "-c")) (cdr args))))
+    (should (equal (car args) "--no-daemon"))
+    (should (= (length (cdr args)) (* 2 (length seance--codex-hooks))))
+    (dolist (hook-event seance--codex-hooks)
+      (should (seq-some (lambda (arg)
+                          (string-prefix-p (format "hooks.%s=" (car hook-event)) arg))
+                        overrides)))
+    (dolist (override overrides)
+      (should (string-search (concat "command=" (seance--toml-string hook)) override)))
+    (should (seq-some (lambda (arg) (string-search ",async=true}" arg)) overrides))
+    (should (equal (seance--toml-string "a \"b\" \\ c\n")
+                   "\"a \\\"b\\\" \\\\ c\\n\""))))
+
+(defconst seance-test-codex-transcript-lines
+  '(((timestamp . "t") (ordinal . 0) (type . "session_meta")
+     (payload . ((id . "s1") (cwd . "/src"))))
+    ((type . "response_item")
+     (payload . ((type . "message") (role . "user")
+                 (content . [((type . "input_text")
+                              (text . "<environment_context>x</environment_context>"))]))))
+    ((type . "event_msg")
+     (payload . ((type . "item_completed")
+                 (item . ((type . "UserMessage")
+                          (content . [((type . "text") (text . "Fix the bug"))]))))))
+    ((type . "event_msg")
+     (payload . ((type . "item_completed")
+                 (item . ((type . "AgentMessage")
+                          (content . [((type . "Text") (text . "Looking."))]))))))
+    ((type . "event_msg")
+     (payload . ((type . "item_completed")
+                 (item . ((type . "Reasoning") (summary . "hmm"))))))
+    ((type . "event_msg")
+     (payload . ((type . "item_completed")
+                 (item . ((type . "CommandExecution")
+                          (command . ["/bin/zsh" "-lc" "make test"])
+                          (aggregated_output . "ok"))))))
+    ((type . "event_msg")
+     (payload . ((type . "item_completed")
+                 (item . ((type . "FileChange")
+                          (changes . ((/src/seance.el . ((type . "update"))))))))))
+    ((type . "event_msg")
+     (payload . ((type . "item_completed")
+                 (item . ((type . "AgentMessage")
+                          (content . [((type . "Text") (text . "Fixed it."))]))))))
+    ((type . "event_msg")
+     (payload . ((type . "item_completed")
+                 (item . ((type . "UserMessage")
+                          (content . [((type . "text") (text . "Next"))]))))))
+    ((type . "event_msg") (payload . ((type . "turn_aborted") (reason . "interrupted")))))
+  "A Codex rollout, one JSON object per element.")
+
+(ert-deftest seance-test-codex-transcript-renders-markdown ()
+  (let ((file (make-temp-file "rollout" nil ".jsonl")))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (dolist (line seance-test-codex-transcript-lines)
+              (insert (json-serialize line) "\n")))
+          (should (eq (seance--transcript-kind file) 'codex))
+          (should (equal (seance-test-transcript-markdown file)
+                         "# You
+
+Fix the bug
+
+## Codex
+
+Looking.
+
+- `Shell: make test`
+- `Edit: /src/seance.el`
+
+Fixed it.
+
+# You
+
+Next
+
+*Interrupted*
+
+")))
+      (delete-file file))))
+
+(ert-deftest seance-test-codex-command ()
+  (should (equal (seance--codex-command '("/bin/zsh" "-lc" "ls -a")) "ls -a"))
+  (should (equal (seance--codex-command '("git" "commit" "-m" "a b"))
+                 "git commit -m \"a b\""))
+  (should (equal (seance--codex-command "ls") "ls")))
+
+(ert-deftest seance-test-directory-title-is-no-title ()
+  ;; Codex titles its terminal with the directory's name.
+  (seance-test-with-terminal terminal
+    (seance-test-report "1" 'hook_event_name "SessionStart" 'cwd "/tmp/project")
+    (let ((agent (gethash "1" seance--agents)))
+      (with-current-buffer terminal
+        (setq-local ghostel-title "⠋ project"))
+      (should (equal (seance--agent-title agent) ""))
+      (with-current-buffer terminal
+        (setq-local ghostel-title "Fix login"))
+      (should (equal (seance--agent-title agent) "Fix login")))))
+
+(ert-deftest seance-test-codex-prompt-file ()
+  (should (string-match-p seance--prompt-file-regexp
+                          "/Users/me/.codex/editor/.tmpqHeODU.md"))
+  (should-not (string-match-p seance--prompt-file-regexp
+                              "/Users/me/.codex/editor/sub/notes.txt")))
 
 ;;; seance-test.el ends here
