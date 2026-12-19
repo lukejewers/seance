@@ -15,7 +15,8 @@ Emacs through hooks and `emacsclient`. There's nothing else to run.
   what it's waiting for instead of its title.
 - `seance-control` fills the frame with the board on top and an agent
   below. Anything you open from the board goes in the bottom window.
-  Run it again, or press `q` in the board, to get your windows back.
+  Press `q` in the board to close it and stay in the window below, or
+  run `seance-control` again to get your windows back.
 - `seance-launch` starts an agent in a new ghostel buffer at the project
   root, named `*claude: PROJECT*`. `C-u` asks for a project. `C-u C-u`
   also asks for a name, giving `*claude: PROJECT (NAME)*`.

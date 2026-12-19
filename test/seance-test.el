@@ -238,17 +238,12 @@ BUFFERS is a symbol, or a list of them.  The first buffer is named
                 (should (= (window-height below) height)))
               (seance-list-visit)
               (should (eq (selected-window) below))
-              ;; q in the board puts the windows back as they were.
+              ;; Calling it again from the board puts the windows back as they were.
               (select-window board)
-              (seance-list-quit)
+              (seance-control)
               (should (= (length (window-list)) 2))
               (should (eq (window-buffer (selected-window)) other))
               (should-not (seance--control-board-window))
-              ;; So does calling it again from the board.
-              (seance-control)
-              (seance-control)
-              (should-not (seance--control-board-window))
-              (should (eq (window-buffer (selected-window)) other))
               ;; Called again from the agent, it keeps the agent.
               (let ((origin (selected-window)))
                 (seance-control)
@@ -257,7 +252,16 @@ BUFFERS is a symbol, or a list of them.  The first buffer is named
                 (should-not (seance--control-board-window))
                 (should (= (length (window-list)) 2))
                 (should (eq (selected-window) origin))
-                (should (eq (window-buffer origin) terminal)))))
+                (should (eq (window-buffer origin) terminal)))
+              ;; q in the board just closes the board and stays in the agent below.
+              (switch-to-buffer other)
+              (seance-control)
+              (let ((below (window-parameter nil 'seance-control)))
+                (seance-list-quit)
+                (should (one-window-p))
+                (should (eq (selected-window) below))
+                (should (eq (window-buffer) terminal))
+                (should-not (seance--control-board-window)))))
         (kill-buffer other)))
     (kill-buffer seance-buffer-name)))
 

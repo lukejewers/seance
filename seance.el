@@ -735,10 +735,14 @@ control screen, the new agent shows in the window below the board."
 
 (defun seance-list-quit ()
   "Close the board.
-On the control screen, put back the windows it replaced."
+On the control screen, close the board window and select the window
+below it."
   (interactive)
-  (if (seance--control-target)
-      (seance-control-quit)
+  (if-let* ((target (seance--control-target)))
+      (let ((board (current-buffer)))
+        (delete-window)
+        (bury-buffer board)
+        (select-window target))
     (quit-window)))
 
 (defvar-keymap seance-list-mode-map
@@ -812,7 +816,7 @@ Called again, leave the control screen with `seance-control-quit'."
     (let ((agent (or (seance--buffer-agent) (car (seance--sorted-agents))))
           (configuration (current-window-configuration))
           (board (seance--board)))
-      ;; Side windows included; q brings them back.
+      ;; Side windows included; `seance-control-quit' brings them back.
       (let ((ignore-window-parameters t))
         (delete-other-windows))
       ;; This window may have been the board's popup.
