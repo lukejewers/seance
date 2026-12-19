@@ -9,21 +9,28 @@
 # outside a terminal that seance tagged with SEANCE_ID.  See README.md.
 set -u
 
-input=$(cat)
-
 if [ -n "${1:-}" ]; then
+  input=$(cat)
   printf '%s\n' "$input" | sh -c "$1"
 fi
 
 # SEANCE_ID goes in a file name below, so it must be numeric, as
 # seance-send requires anyway.
-case "${SEANCE_ID:-}" in '' | *[!0-9]*) exit 0 ;; esac
-command -v jq >/dev/null 2>&1 || exit 0
+case "${SEANCE_ID:-}" in
+  '' | *[!0-9]*)
+    [ -z "${1:-}" ] && cat >/dev/null
+    exit 0
+    ;;
+esac
+if ! command -v jq >/dev/null 2>&1; then
+  [ -z "${1:-}" ] && cat >/dev/null
+  exit 0
+fi
 
 # One jq run: the session ID on the first line, the report on the second.
 # Antigravity runs this through sh -c, which execs it, so the parent is
 # the agent itself.  Its process ID tells it apart from agents it runs.
-parsed=$(printf '%s\n' "$input" | jq -r --arg ppid "$PPID" '
+jq_filter='
   . as $input
   | (.session_id // "" | gsub("[^A-Za-z0-9-]"; "")),
   ((.context_window // {}) as $c
@@ -47,7 +54,12 @@ parsed=$(printf '%s\n' "$input" | jq -r --arg ppid "$PPID" '
           pid: ($ppid | tonumber? // null)}
      else {} end
    | tojson)
-') || exit 0
+'
+if [ -n "${1:-}" ]; then
+  parsed=$(printf '%s\n' "$input" | jq -r --arg ppid "$PPID" "$jq_filter") || exit 0
+else
+  parsed=$(jq -r --arg ppid "$PPID" "$jq_filter") || exit 0
+fi
 session=${parsed%%
 *}
 info=${parsed#*
@@ -58,13 +70,22 @@ info=${parsed#*
 # and session, in a directory only this user can write to.
 dir="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/seance"
 last="$dir/statusline-$SEANCE_ID-$session"
-if [ -f "$last" ] && [ "$(cat "$last")" = "$info" ]; then
-  exit 0
+if [ -r "$last" ]; then
+  prev=
+  IFS= read -r prev <"$last" || :
+  if [ "$prev" = "$info" ]; then
+    exit 0
+  fi
 fi
 
+case "$0" in
+  */*) send="${0%/*}/seance-send" ;;
+  *) send="./seance-send" ;;
+esac
+
 # Emacs answers t once it has recorded the numbers.
-reply=$(printf '%s\n' "$info" | "$(dirname "$0")/seance-send" .)
-if [ "$reply" = t ] && mkdir -p "$dir"; then
-  printf '%s' "$info" >"$last"
+reply=$(printf '%s\n' "$info" | "$send" .)
+if [ "$reply" = t ] && { [ -d "$dir" ] || mkdir -p "$dir"; }; then
+  printf '%s\n' "$info" >"$last"
 fi
 exit 0

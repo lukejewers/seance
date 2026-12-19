@@ -12,7 +12,10 @@
 # window, and the process ID that tells the agent apart from agents it
 # runs is this hook's parent, Codex itself.
 set -u
-send="$(dirname "$0")/seance-send"
+case "$0" in
+  */*) send="${0%/*}/seance-send" ;;
+  *) send="./seance-send" ;;
+esac
 
 if [ "${1:-}" != codex ]; then
   exec "$send" '
@@ -32,9 +35,11 @@ cache="${CODEX_HOME:-$HOME/.codex}/models_cache.json"
 # the model.
 exec "$send" '
   (.model // null) as $slug
-  | (($cache | try fromjson catch {}) | .models? // []
-     | map(select(.slug == $slug)) | .[0]) as $info
   | (.agent_id // null) as $subagent
+  | (if ($subagent | not) and $slug then
+       first((($cache | try fromjson catch {}) | .models? // []
+              | .[] | select(.slug == $slug)), null)
+     else null end) as $info
   | {hook_event_name, cwd, agent_id, reason, transcript_path,
      pid: ($ppid | tonumber? // null)}
   + if $subagent or ($slug | not) then {}

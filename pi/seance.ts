@@ -56,7 +56,7 @@ export default function (pi: ExtensionAPI) {
 
   // The model and how much of the context window is used.  Pi reports
   // null tokens when it doesn't know, such as straight after a compaction.
-  function reportInfo(
+  function info(
     ctx: {
       model: Model | undefined;
       getContextUsage(): { tokens: number | null; percent: number | null } | undefined;
@@ -64,18 +64,23 @@ export default function (pi: ExtensionAPI) {
     model: Model | undefined = ctx.model,
   ) {
     const usage = ctx.getContextUsage();
-    report({
-      hook_event_name: "Info",
+    return {
       model_name: model?.name || model?.id || null,
       context_tokens: usage?.tokens ?? null,
       context_percent: usage?.percent ?? null,
-    });
+    };
+  }
+
+  function reportInfo(
+    ctx: Parameters<typeof info>[0],
+    model: Model | undefined = ctx.model,
+  ) {
+    report({ hook_event_name: "Info", ...info(ctx, model) });
   }
 
   pi.on("session_start", (_event, ctx) => {
     running = false;
-    report({ hook_event_name: "SessionStart", ...where(ctx) });
-    reportInfo(ctx);
+    report({ hook_event_name: "SessionStart", ...where(ctx), ...info(ctx) });
   });
 
   pi.on("turn_end", (_event, ctx) => {
@@ -108,8 +113,11 @@ export default function (pi: ExtensionAPI) {
   // Unlike agent_end, Pi will not carry on by itself after agent_settled.
   pi.on("agent_settled", (event, ctx) => {
     running = false;
-    report({ hook_event_name: event.aborted ? "Interrupt" : "Stop", ...where(ctx) });
-    reportInfo(ctx);
+    report({
+      hook_event_name: event.aborted ? "Interrupt" : "Stop",
+      ...where(ctx),
+      ...info(ctx),
+    });
   });
 
   // Other reasons replace the session, and session_start follows.  Pi

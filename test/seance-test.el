@@ -509,19 +509,58 @@ BUFFERS is a symbol, or a list of them.  The first buffer is named
   ;; A repository could make its settings a pipe or a link to a device.
   (should-not (seance--read-json-file "/dev/zero"))
   (should-not (seance--read-json-file "/nonexistent/settings.json"))
-  (let ((big (make-temp-file "seance-big" nil ".json")))
+  (let* ((dir (make-temp-file "seance-big" t))
+         (big (expand-file-name "big.json" dir))
+         (link (expand-file-name "link.json" dir)))
     (unwind-protect
         (progn
           (with-temp-file big
             (insert "{\"statusLine\":{\"command\":\"x\"}}"))
+          (make-symbolic-link big link)
           (should (seance--read-json-file big))
+          (should (seance--read-json-file link))
           (with-temp-file big
             (insert "{\"a\":\"" (make-string (* 1024 1024) ?x) "\"}"))
-          (should-not (seance--read-json-file big)))
-      (delete-file big)))
+          (should-not (seance--read-json-file big))
+          ;; A symlink to an oversized file must not bypass the size limit.
+          (should-not (seance--read-json-file link)))
+      (delete-directory dir t)))
   (seance-test-with-terminal terminal
     (seance-test-report "1" 'hook_event_name "SessionStart" 'transcript_path "/dev/zero")
     (should-error (seance--transcript-file terminal) :type 'user-error)))
+
+(ert-deftest seance-test-report-skips-noop-refresh-and-keeps-cwd ()
+  (seance-test-with-terminal terminal
+    (let ((refreshes 0)
+          (seance--lighter ""))
+      (cl-letf* ((orig (symbol-function 'seance--refresh))
+                 ((symbol-function 'seance--refresh)
+                  (lambda () (cl-incf refreshes) (funcall orig))))
+        (seance-test-report "1" 'hook_event_name "UserPromptSubmit" 'cwd "/tmp/project")
+        (should (= refreshes 1))
+        ;; Repeat event with no state change skips redrawing, and keeps cwd when omitted.
+        (should (eq (seance-test-report "1" 'hook_event_name "PostToolUse") t))
+        (should (= refreshes 1))
+        (should (equal (seance-agent-cwd (gethash "1" seance--agents)) "/tmp/project"))
+        ;; Changing the blocked message refreshes even when status stays blocked.
+        (seance-test-report "1" 'hook_event_name "Notification"
+                            'notification_type "permission_prompt" 'message "First")
+        (should (= refreshes 2))
+        (should (equal seance--lighter " [1 blocked]"))
+        (seance-test-report "1" 'hook_event_name "Notification"
+                            'notification_type "permission_prompt" 'message "Second")
+        (should (= refreshes 3))
+        (should (equal (seance-agent-message (gethash "1" seance--agents)) "Second"))
+        ;; Killing an untracked tagged buffer does not refresh.
+        (with-temp-buffer
+          (setq seance--id "999")
+          (seance--forget-current-buffer))
+        (should (= refreshes 3))
+        ;; Killing the tracked buffer clears the cached lighter.
+        (with-current-buffer terminal
+          (seance--forget-current-buffer))
+        (should (= refreshes 4))
+        (should (equal seance--lighter ""))))))
 
 (ert-deftest seance-test-board-highlights-line ()
   (seance-test-with-terminal _terminal
@@ -1374,6 +1413,57 @@ Runs the server hooks seance uses, in the order emacsclient would."
     (and (buffer-local-value 'seance-transcript-mode (window-buffer window))
          window)))
 
+(ert-deftest seance-test-transcript-caches-unchanged-file ()
+  (seance-test-with-transcript file
+    (seance-test-with-terminal terminal
+      (let ((seance-transcript-major-mode 'text-mode)
+            (parses 0)
+            (transcript nil))
+        (seance-test-report "1" 'hook_event_name "SessionStart" 'transcript_path file)
+        (unwind-protect
+            (cl-letf* ((orig (symbol-function 'seance--transcript))
+                       ((symbol-function 'seance--transcript)
+                        (lambda (path) (cl-incf parses) (funcall orig path))))
+              (setq transcript (seance--open-transcript terminal))
+              (should (= parses 1))
+              ;; Opening again with an unchanged file reuses the buffer contents.
+              (should (eq (seance--open-transcript terminal) transcript))
+              (should (= parses 1))
+              ;; Explicit refresh always rereads.
+              (with-current-buffer transcript
+                (seance-transcript-refresh))
+              (should (= parses 2))
+              ;; Appending to the file invalidates the cache.
+              (with-temp-buffer
+                (insert-file-contents file)
+                (goto-char (point-max))
+                (insert "}}\n" (json-serialize '((type . "user")
+                                                  (message (content . "Updated")))) "\n")
+                (write-region nil nil file))
+              (seance--open-transcript terminal)
+              (should (= parses 3))
+              (with-current-buffer transcript
+                (should (string-suffix-p "# You\n\nUpdated\n\n" (buffer-string)))))
+          (when (buffer-live-p transcript)
+            (kill-buffer transcript)))))))
+
+(ert-deftest seance-test-transcript-handles-malformed-lines-and-nil-text ()
+  (let ((file (make-temp-file "seance-malformed" nil ".jsonl")))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            ;; Broken line matching the regexp followed by a valid line whose
+            ;; content mentions the regexp twice, plus a nil text block.
+            (insert "{\"type\":\"user\",\"broken\n"
+                    (json-serialize '((type . "user")
+                                      (message (content . [((type . "text") (text . :null))
+                                                           ((type . "text")
+                                                            (text . "\"type\":\"user\" ok"))]))))
+                    "\n"))
+          (should (equal (seance-test-transcript-markdown file)
+                         "# You\n\n\"type\":\"user\" ok\n\n")))
+      (delete-file file))))
+
 (ert-deftest seance-test-prompt-shows-transcript ()
   (seance-test-with-prompt terminal prompt
     (should (eq (window-buffer) prompt))
@@ -1392,7 +1482,22 @@ Runs the server hooks seance uses, in the order emacsclient would."
     (with-current-buffer prompt
       (seance--prompt-done))
     (should (one-window-p))
-    (should (eq (window-buffer) prompt))))
+    (should (eq (window-buffer) prompt))
+    ;; If the transcript window was switched to another buffer, one toggle
+    ;; reopens the transcript and hiding clears `seance-beside-prompt'.
+    (let ((other (generate-new-buffer "*seance-other*")))
+      (unwind-protect
+          (with-current-buffer prompt
+            (seance-transcript-toggle)
+            (set-window-buffer (seance-test-transcript-window) other)
+            (seance-transcript-toggle)
+            (let ((window (seance-test-transcript-window)))
+              (should window)
+              (should (window-parameter window 'seance-beside-prompt))
+              (seance--prompt-done)
+              (should-not (and (window-live-p window)
+                               (window-parameter window 'seance-beside-prompt)))))
+        (kill-buffer other)))))
 
 (ert-deftest seance-test-prompt-transcript-quits-with-q ()
   (seance-test-with-prompt terminal prompt

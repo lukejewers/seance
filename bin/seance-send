@@ -32,5 +32,10 @@ form=$(jq -r --arg id "$SEANCE_ID" "$@" "($filter)"'
   | .pid //= ($ENV.CLAUDE_PID // "" | tonumber? // null)
   | "(seance-report \($id | tojson) \(tojson | tojson))"') || exit 0
 
-timeout 5 "${SEANCE_EMACSCLIENT:-emacsclient}" --eval "$form" 2>/dev/null
+client="${SEANCE_EMACSCLIENT:-emacsclient}"
+if command -v timeout >/dev/null 2>&1; then
+  timeout 5 "$client" --eval "$form" 2>/dev/null
+else
+  "$client" --eval "$form" 2>/dev/null
+fi
 exit 0

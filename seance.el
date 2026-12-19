@@ -132,8 +132,14 @@ nil, `seance-launch' asks only with two prefix arguments."
   "SEANCE_ID of the terminal in this buffer.")
 (put 'seance--id 'permanent-local t)
 
-(defconst seance--status-order '(blocked done working idle)
-  "Statuses from most to least in need of attention.")
+(defun seance--status-rank (status)
+  "Return STATUS's sort rank, lowest for most in need of attention."
+  (pcase status
+    ('blocked 0)
+    ('done 1)
+    ('working 2)
+    ('idle 3)
+    (_ 4)))
 
 (defconst seance--blocking-notifications
   '(nil "permission_prompt" "worker_permission_prompt" "ui_prompt")
@@ -187,22 +193,25 @@ changed or not, so the status line stops sending the same report."
                                    :null-object nil :false-object nil))
          (agent (gethash id seance--agents))
          (status (seance--event-status event (and agent (seance-agent-status agent)))))
-    (unless (seance--foreign-p id event)
-      (when status
-        (seance--update id status event))
-      (when (or (seance--update-info id event) status)
-        (seance--refresh))
-      (and (gethash id seance--agents) t))))
+    (unless (seance--foreign-p agent event)
+      (let ((changed nil))
+        (when status
+          (setq changed (seance--update id agent status event)
+                agent (gethash id seance--agents)))
+        (when (and agent (seance--update-info agent event))
+          (setq changed t))
+        (when changed
+          (seance--refresh)))
+      (and agent t))))
 
-(defun seance--foreign-p (id event)
-  "Return non-nil if EVENT is not from the agent tagged ID.
+(defun seance--foreign-p (agent event)
+  "Return non-nil if EVENT is not from AGENT.
 Programs the agent runs inherit its terminal's SEANCE_ID, so an agent
 it starts, such as `claude -p', reports under the same ID.  EVENT's
 pid tells them apart.  A new process takes over the ID once the
 agent's own process has exited."
-  (when-let* ((pid (alist-get 'pid event))
-              (agent (gethash id seance--agents))
-              (own (seance-agent-pid agent)))
+  (when-let* ((own (and agent (seance-agent-pid agent)))
+              (pid (alist-get 'pid event)))
     (and (/= pid own) (process-attributes own) t)))
 
 (defun seance--display-text (value)
@@ -216,44 +225,42 @@ break the board's rows or reorder what it shows."
         "[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"
         " " value t t)))
 
-(defun seance--update-info (id event)
-  "Record the model and context use in EVENT for the agent tagged ID.
+(defun seance--update-info (agent event)
+  "Record the model and context use in EVENT for AGENT.
 EVENT carries them as model_name, context_tokens and context_percent,
 any of which may be null when unknown.  A SessionStart event without
 the context fields clears the context use.  Also records EVENT's
 title, for agents that set no terminal title, and its
 transcript_path, which the board does not show.  Returns non-nil if
 that changed anything shown on the board."
-  (when-let* ((agent (gethash id seance--agents)))
-    (let ((model (assq 'model_name event))
-          (tokens (assq 'context_tokens event))
-          (percent (assq 'context_percent event))
-          (title (assq 'title event))
-          (transcript (alist-get 'transcript_path event))
-          (changed nil))
-      (when (stringp transcript)
-        (setf (seance-agent-transcript agent) transcript))
-      (cl-macrolet ((set-text (place field)
-                      `(when ,field
-                         (let ((text (seance--display-text (cdr ,field))))
-                           (unless (equal ,place text)
-                             (setf ,place text
-                                   changed t))))))
-        (set-text (seance-agent-title agent) title)
-        (set-text (seance-agent-model agent) model))
-      (when (or tokens percent
-                (equal (alist-get 'hook_event_name event) "SessionStart"))
-        (unless (and (eql (seance-agent-context-tokens agent) (cdr tokens))
-                     (eql (seance-agent-context-percent agent) (cdr percent)))
-          (setf (seance-agent-context-tokens agent) (cdr tokens)
-                (seance-agent-context-percent agent) (cdr percent)
-                changed t)))
-      changed)))
+  (let ((model (assq 'model_name event))
+        (tokens (assq 'context_tokens event))
+        (percent (assq 'context_percent event))
+        (title (assq 'title event))
+        (transcript (alist-get 'transcript_path event))
+        (changed nil))
+    (when (stringp transcript)
+      (setf (seance-agent-transcript agent) transcript))
+    (cl-macrolet ((set-text (place field)
+                    `(when ,field
+                       (let ((text (seance--display-text (cdr ,field))))
+                         (unless (equal ,place text)
+                           (setf ,place text
+                                 changed t))))))
+      (set-text (seance-agent-title agent) title)
+      (set-text (seance-agent-model agent) model))
+    (when (or tokens percent
+              (equal (alist-get 'hook_event_name event) "SessionStart"))
+      (unless (and (eql (seance-agent-context-tokens agent) (cdr tokens))
+                   (eql (seance-agent-context-percent agent) (cdr percent)))
+        (setf (seance-agent-context-tokens agent) (cdr tokens)
+              (seance-agent-context-percent agent) (cdr percent)
+              changed t)))
+    changed))
 
-(defun seance--buffer-for-id (id)
+(defun seance--buffer-for-id (id &optional agent)
   "Return the live buffer whose terminal is tagged ID, or nil."
-  (let ((known (when-let* ((agent (gethash id seance--agents)))
-                 (seance-agent-buffer agent))))
+  (let ((known (and agent (seance-agent-buffer agent))))
     (if (and (buffer-live-p known)
              (equal (buffer-local-value 'seance--id known) id))
         known
@@ -269,27 +276,41 @@ that changed anything shown on the board."
   "Return non-nil if BUFFER is shown in the selected window."
   (eq buffer (window-buffer (selected-window))))
 
-(defun seance--update (id status event)
+(defun seance--update (id agent status event)
   "Set the agent tagged ID to STATUS, using details from hook EVENT.
-The caller redraws the board."
-  (let ((buffer (seance--buffer-for-id id)))
+AGENT is the existing `seance-agent' for ID, or nil.  Returns non-nil
+if anything shown on the board changed; the caller redraws the board."
+  (let ((buffer (seance--buffer-for-id id agent)))
     (if (or (eq status 'ended) (not buffer))
-        (remhash id seance--agents)
-      (let* ((agent (or (gethash id seance--agents)
+        (when agent
+          (remhash id seance--agents)
+          t)
+      (let* ((changed (not agent))
+             (agent (or agent
                         (puthash id (seance-agent-create :id id) seance--agents)))
              (watching (seance--watching-p buffer))
-             (status (if (and (eq status 'done) watching) 'idle status)))
+             (status (if (and (eq status 'done) watching) 'idle status))
+             (old-message (seance-agent-message agent)))
         (with-current-buffer buffer
           (setq-local ghostel-annotation-function #'seance--annotation))
         (setf (seance-agent-buffer agent) buffer
-              (seance-agent-cwd agent) (let ((cwd (alist-get 'cwd event)))
-                                         (and (stringp cwd) cwd))
               (seance-agent-pid agent) (or (alist-get 'pid event)
                                            (seance-agent-pid agent)))
-        (when (and (seance--set-status agent status (alist-get 'message event))
-                   (memq status seance-notify-statuses)
-                   (not watching))
-          (funcall seance-notify-function agent))))))
+        (when-let* ((cell (assq 'cwd event)))
+          (let ((cwd (and (stringp (cdr cell)) (cdr cell))))
+            (unless (equal (seance-agent-cwd agent) cwd)
+              (setf (seance-agent-cwd agent) cwd)
+              (setq changed t))))
+        (let ((status-changed (seance--set-status agent status
+                                                  (alist-get 'message event))))
+          (when (or status-changed
+                    (not (equal old-message (seance-agent-message agent))))
+            (setq changed t))
+          (when (and status-changed
+                     (memq status seance-notify-statuses)
+                     (not watching))
+            (funcall seance-notify-function agent)))
+        changed))))
 
 (defun seance--set-status (agent status &optional message)
   "Set AGENT to STATUS, and return non-nil if that changed its status.
@@ -320,7 +341,11 @@ its prompt.  The agent's next hook event overrides either guess."
 
 (defun seance--status-face (status)
   "Return the face for STATUS."
-  (intern (format "seance-%s" status)))
+  (pcase status
+    ('blocked 'seance-blocked)
+    ('done 'seance-done)
+    ('working 'seance-working)
+    (_ 'seance-idle)))
 
 (defun seance--status-label (agent)
   "Return AGENT's status as a propertized string."
@@ -357,8 +382,8 @@ its prompt.  The agent's next hook event overrides either guess."
 
 (defun seance--agent< (a b)
   "Return non-nil if agent A needs attention before agent B."
-  (let ((rank-a (seq-position seance--status-order (seance-agent-status a)))
-        (rank-b (seq-position seance--status-order (seance-agent-status b))))
+  (let ((rank-a (seance--status-rank (seance-agent-status a)))
+        (rank-b (seance--status-rank (seance-agent-status b))))
     (if (= rank-a rank-b)
         (< (seance-agent-changed a) (seance-agent-changed b))
       (< rank-a rank-b))))
@@ -369,10 +394,11 @@ its prompt.  The agent's next hook event overrides either guess."
                     (hash-table-values seance--agents))
         #'seance--agent<))
 
+(defvar seance--lighter ""
+  "Cached mode-line lighter for `seance-mode'.")
+
 (defun seance--mode-line ()
-  "Return the mode-line lighter for `seance-mode'.
-This runs on every mode-line redisplay, so it counts in one pass
-without sorting."
+  "Return the mode-line lighter for `seance-mode'."
   (let ((blocked 0) (done 0))
     (maphash (lambda (_id agent)
                (when (seance--agent-live-p agent)
@@ -380,11 +406,13 @@ without sorting."
                    ('blocked (cl-incf blocked))
                    ('done (cl-incf done)))))
              seance--agents)
-    (let ((parts (seq-keep (lambda (entry)
-                             (when (> (cdr entry) 0)
-                               (propertize (format "%d %s" (cdr entry) (car entry))
-                                           'face (seance--status-face (car entry)))))
-                           `((blocked . ,blocked) (done . ,done)))))
+    (let ((parts (delq nil
+                       (list (when (> blocked 0)
+                               (propertize (format "%d blocked" blocked)
+                                           'face 'seance-blocked))
+                             (when (> done 0)
+                               (propertize (format "%d done" done)
+                                           'face 'seance-done))))))
       (if parts
           (concat " [" (string-join parts ", ") "]")
         ""))))
@@ -502,6 +530,7 @@ For a directory, the end of the path says most."
 
 (defun seance--refresh ()
   "Redraw the board, fit its popup to the agents, and update mode lines."
+  (setq seance--lighter (seance--mode-line))
   (when-let* ((board (get-buffer seance-buffer-name)))
     (seance--redraw-board board)
     ;; Not the control screen's board, as resizing it would resize the
@@ -885,7 +914,8 @@ Reading a pipe or a device such as /dev/zero would never finish."
   (and (file-regular-p file)
        (file-readable-p file)
        (or (not max-size)
-           (<= (file-attribute-size (file-attributes file)) max-size))))
+           (when-let* ((attrs (file-attributes (file-truename file))))
+             (<= (file-attribute-size attrs) max-size)))))
 
 (defun seance--statusline-setting (statusline &optional extra)
   "Return STATUSLINE, a statusLine setting, wrapped in bin/seance-statusline.
@@ -906,40 +936,26 @@ are kept.  Without a command of its own, EXTRA, an alist, is added."
                       (concat wrapper " " (shell-quote-argument command))
                     wrapper)))))
 
-(defun seance--agy-settings ()
-  "Return the --settings JSON that gives the Antigravity CLI seance's status line.
-It wraps the statusLine command in the user's Antigravity settings, if
-any.  Without one, the CLI's own status line stays, with seance's empty
-one below it."
-  (let* ((file (expand-file-name "~/.gemini/antigravity-cli/settings.json"))
-         (statusline (alist-get 'statusLine (seance--read-json-file file))))
+(defun seance--statusline-settings (files &optional extra)
+  "Return --settings JSON wrapping the first statusLine found in FILES.
+EXTRA is passed to `seance--statusline-setting'."
+  (let ((statusline
+         (seq-some (lambda (file)
+                     (let ((s (alist-get 'statusLine (seance--read-json-file file))))
+                       (and (consp s) s)))
+                   files)))
     (json-serialize
-     `((statusLine . ,(seance--statusline-setting
-                       (and (consp statusline) statusline)
-                       '((stack_with_default . t)))))
+     `((statusLine . ,(seance--statusline-setting statusline extra)))
      :null-object :null :false-object :false)))
-
-(defun seance--claude-statusline (directory)
-  "Return the statusLine setting Claude Code would use in DIRECTORY.
-Looks in the project's local and shared settings, then the user's, and
-returns the first statusLine found as an alist, or nil."
-  (let ((config (or (getenv "CLAUDE_CONFIG_DIR") "~/.claude")))
-    (seq-some (lambda (file)
-                (let ((statusline (alist-get 'statusLine (seance--read-json-file file))))
-                  (and (consp statusline) statusline)))
-              (list (expand-file-name ".claude/settings.local.json" directory)
-                    (expand-file-name ".claude/settings.json" directory)
-                    (expand-file-name "settings.json" config)))))
 
 (defun seance--claude-settings (directory)
   "Return the --settings JSON that wraps the status line in DIRECTORY.
-The status line command becomes bin/seance-statusline, given the
-command from the user's own statusLine setting, if any, to run.  The
-setting's other keys, such as padding, are kept."
-  (json-serialize
-   `((statusLine . ,(seance--statusline-setting
-                     (seance--claude-statusline directory))))
-   :null-object :null :false-object :false))
+Looks in the project's local and shared settings, then the user's."
+  (let ((config (or (getenv "CLAUDE_CONFIG_DIR") "~/.claude")))
+    (seance--statusline-settings
+     (list (expand-file-name ".claude/settings.local.json" directory)
+           (expand-file-name ".claude/settings.json" directory)
+           (expand-file-name "settings.json" config)))))
 
 (defconst seance--codex-hooks
   '(("SessionStart") ("UserPromptSubmit") ("PermissionRequest")
@@ -980,20 +996,24 @@ PROGRAM is matched by its file name: claude, codex, pi, or agy for the
 Antigravity CLI.  DIRECTORY is where it will run, used to find Claude
 Code's project settings.  Returns nil for other programs, or when the
 integration files are missing."
-  (let ((plugin (expand-file-name ".claude-plugin/plugin.json" seance--root))
-        (extension (expand-file-name "pi/seance.ts" seance--root)))
-    (pcase (file-name-nondirectory program)
-      ("claude" (when (file-exists-p plugin)
-                  (append (list "--plugin-dir" (directory-file-name seance--root))
-                          (and seance-claude-statusline
-                               (list "--settings"
-                                     (seance--claude-settings
-                                      (or directory default-directory)))))))
-      ("codex" (seance--codex-args))
-      ("pi" (when (file-exists-p extension)
-              (list "-e" extension)))
-      ((or "agy" "antigravity")
-       (list "--settings" (seance--agy-settings))))))
+  (pcase (file-name-nondirectory program)
+    ("claude"
+     (when (file-exists-p (expand-file-name ".claude-plugin/plugin.json" seance--root))
+       (append (list "--plugin-dir" (directory-file-name seance--root))
+               (and seance-claude-statusline
+                    (list "--settings"
+                          (seance--claude-settings
+                           (or directory default-directory)))))))
+    ("codex" (seance--codex-args))
+    ("pi"
+     (let ((extension (expand-file-name "pi/seance.ts" seance--root)))
+       (when (file-exists-p extension)
+         (list "-e" extension))))
+    ((or "agy" "antigravity")
+     (list "--settings"
+           (seance--statusline-settings
+            (list (expand-file-name "~/.gemini/antigravity-cli/settings.json"))
+            '((stack_with_default . t)))))))
 
 (defvar seance--agent-history nil
   "Minibuffer history of agent names for `seance-launch'.")
@@ -1060,14 +1080,15 @@ Returns the new buffer."
 
 (defun seance--tag-terminal ()
   "Give the terminal about to spawn in this buffer a fresh SEANCE_ID."
-  (when seance--id
-    (remhash seance--id seance--agents))
+  (when (and seance--id (gethash seance--id seance--agents))
+    (remhash seance--id seance--agents)
+    (seance--refresh))
   (setq seance--id (number-to-string (cl-incf seance--next-id)))
   (setenv "SEANCE_ID" seance--id))
 
 (defun seance--forget-current-buffer ()
   "Stop tracking the agent in the buffer being killed."
-  (when seance--id
+  (when (and seance--id (gethash seance--id seance--agents))
     (remhash seance--id seance--agents)
     (seance--refresh)))
 
@@ -1157,19 +1178,20 @@ parse are skipped, so a line still being written is too."
     (insert-file-contents file)
     (goto-char (point-min))
     (let ((objects nil))
-      (while (not (eobp))
-        (let ((start (point))
-              (end (line-end-position)))
-          (when (or (not regexp) (re-search-forward regexp end t))
-            (goto-char start)
-            (push (ignore-errors (json-parse-buffer :object-type 'alist
-                                                    :array-type 'list
-                                                    :null-object nil
-                                                    :false-object nil))
-                  objects))
+      (while (if regexp
+                 (re-search-forward regexp nil t)
+               (not (eobp)))
+        (beginning-of-line)
+        (let ((end (line-end-position)))
+          (when-let* ((object (ignore-errors
+                                (json-parse-buffer :object-type 'alist
+                                                   :array-type 'list
+                                                   :null-object nil
+                                                   :false-object nil))))
+            (push object objects))
           (goto-char end)
           (forward-line 1)))
-      (nreverse (delq nil objects)))))
+      (nreverse objects))))
 
 (defun seance--transcript-prompt (content)
   "Return what the user wrote in message CONTENT, or nil if nothing.
@@ -1180,7 +1202,7 @@ the markup Claude Code records for slash commands, give nil."
                    content
                  (mapconcat (lambda (block)
                               (if (equal (alist-get 'type block) "text")
-                                  (alist-get 'text block)
+                                  (or (alist-get 'text block) "")
                                 ""))
                             content "\n\n")))))
     (unless (or (string-empty-p text)
@@ -1381,16 +1403,21 @@ and Antigravity steps with an index."
 
 (defun seance--tool-summary (name input)
   "Return a one-line summary of a call to tool NAME with INPUT, an alist."
-  (let* ((detail (seq-some (lambda (key)
-                             (let ((value (and (consp input) (alist-get key input))))
-                               (and (stringp value) (not (string-empty-p value))
-                                    value)))
-                           seance--tool-input-keys))
+  (let* ((detail (and (consp input)
+                      (seq-some (lambda (key)
+                                  (let ((value (alist-get key input)))
+                                    (and (stringp value)
+                                         (not (string-empty-p value))
+                                         value)))
+                                seance--tool-input-keys)))
+         (first-line (and detail
+                          (if-let* ((nl (string-search "\n" detail)))
+                              (substring detail 0 nl)
+                            detail)))
          (summary (concat name
-                          (and detail
+                          (and first-line
                                (concat ": " (truncate-string-to-width
-                                             (car (split-string detail "\n"))
-                                             100 nil nil t))))))
+                                             first-line 100 nil nil t))))))
     (if (string-search "`" summary)
         (format "`` %s ``" summary)
       (format "`%s`" summary))))
@@ -1453,13 +1480,26 @@ Signal a `user-error' if it is not an agent or has none yet."
       (user-error "No transcript for %s yet" (buffer-name buffer)))
     file))
 
-(defun seance--render-transcript (buffer source)
-  "Fill transcript BUFFER with the conversation of agent buffer SOURCE."
-  (let ((transcript (seance--transcript (seance--transcript-file source))))
+(defvar-local seance--transcript-stamp nil
+  "File identity (FILE MTIME SIZE) last rendered into this transcript buffer.")
+
+(defun seance--transcript-stamp (file)
+  "Return a stamp for FILE's current contents, or nil."
+  (when-let* ((attrs (file-attributes (file-truename file))))
+    (list file (file-attribute-modification-time attrs)
+          (file-attribute-size attrs))))
+
+(defun seance--render-transcript (buffer file &optional force)
+  "Fill transcript BUFFER with the conversation in FILE.
+Unless FORCE is non-nil, skip rereading when FILE is unchanged."
+  (let ((stamp (seance--transcript-stamp file)))
     (with-current-buffer buffer
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (seance--insert-transcript (car transcript) (cdr transcript))))))
+      (when (or force (not stamp) (not (equal stamp seance--transcript-stamp)))
+        (let ((transcript (seance--transcript file))
+              (inhibit-read-only t))
+          (erase-buffer)
+          (seance--insert-transcript (car transcript) (cdr transcript))
+          (setq seance--transcript-stamp stamp))))))
 
 (defun seance--live-source (source)
   "Return agent buffer SOURCE, or signal a `user-error' if it was killed."
@@ -1468,10 +1508,10 @@ Signal a `user-error' if it is not an agent or has none yet."
   source)
 
 (defun seance--open-transcript (source)
-  "Return the transcript buffer of agent buffer SOURCE, freshly read."
-  (seance--transcript-file source)
-  (let ((buffer (seance--transcript-buffer source)))
-    (seance--render-transcript buffer source)
+  "Return the transcript buffer of agent buffer SOURCE, up to date."
+  (let* ((file (seance--transcript-file source))
+         (buffer (seance--transcript-buffer source)))
+    (seance--render-transcript buffer file)
     buffer))
 
 (defun seance--transcript-buffer-name (source)
@@ -1494,9 +1534,10 @@ Signal a `user-error' if it is not an agent or has none yet."
 Point stays where it was, or at the end if it was there."
   (interactive)
   (let ((at-end (eobp))
-        (pos (point)))
-    (seance--render-transcript (current-buffer)
-                               (seance--live-source seance--transcript-source))
+        (pos (point))
+        (file (seance--transcript-file
+               (seance--live-source seance--transcript-source))))
+    (seance--render-transcript (current-buffer) file t)
     (goto-char (if at-end (point-max) (min pos (point-max))))))
 
 ;;; The transcript beside the agent's prompt editor
@@ -1545,12 +1586,19 @@ is still selected and still shows the agent."
         (goto-char (point-max))
         (recenter -1)))))
 
+(defun seance--prompt-transcript-window ()
+  "Return the live transcript window beside this prompt buffer, or nil."
+  (let ((window seance--prompt-transcript-window))
+    (and (window-live-p window)
+         (buffer-local-value 'seance-transcript-mode (window-buffer window))
+         window)))
+
 (defun seance--hide-prompt-transcript ()
   "Close the transcript window beside this prompt buffer, if it is open."
-  (let ((window seance--prompt-transcript-window))
+  (let ((window (seance--prompt-transcript-window)))
     (setq seance--prompt-transcript-window nil)
-    (when (and (window-live-p window)
-               (buffer-local-value 'seance-transcript-mode (window-buffer window)))
+    (when window
+      (set-window-parameter window 'seance-beside-prompt nil)
       (quit-restore-window window 'bury))))
 
 (defun seance--prompt-opened ()
@@ -1579,10 +1627,10 @@ above it."
   (interactive)
   (cond
    (seance--prompt-source
-    (if (window-live-p seance--prompt-transcript-window)
+    (if (seance--prompt-transcript-window)
         (seance--hide-prompt-transcript)
       (seance--show-prompt-transcript)))
-   ((window-parameter nil 'seance-beside-prompt)
+   ((and seance-transcript-mode (window-parameter nil 'seance-beside-prompt))
     (set-window-parameter nil 'seance-beside-prompt nil)
     (quit-restore-window nil 'bury))
    (seance-transcript-mode
@@ -1602,33 +1650,34 @@ above it."
   "n" #'seance-next
   "t" #'seance-transcript-toggle)
 
+(defconst seance--hooks
+  '((ghostel-pre-spawn-hook . seance--tag-terminal)
+    (kill-buffer-hook . seance--forget-current-buffer)
+    (window-selection-change-functions . seance--mark-seen)
+    (window-buffer-change-functions . seance--mark-seen)
+    (server-visit-hook . seance--note-prompt-source)
+    (server-switch-hook . seance--prompt-opened)
+    (server-done-hook . seance--prompt-done))
+  "Hooks managed by `seance-mode'.")
+
 ;;;###autoload
 (define-minor-mode seance-mode
   "Track AI agents running in ghostel buffers.
 Only terminals spawned while this mode is on are tracked."
   :global t
-  :lighter (:eval (seance--mode-line))
+  :lighter (:eval seance--lighter)
+  (let ((hook-fn (if seance-mode #'add-hook #'remove-hook)))
+    (pcase-dolist (`(,hook . ,fn) seance--hooks)
+      (funcall hook-fn hook fn)))
   (if seance-mode
       (progn
         (when (and seance-start-server (not (server-running-p)))
           (server-start))
-        (add-hook 'ghostel-pre-spawn-hook #'seance--tag-terminal)
-        (add-hook 'kill-buffer-hook #'seance--forget-current-buffer)
-        (add-hook 'window-selection-change-functions #'seance--mark-seen)
-        (add-hook 'window-buffer-change-functions #'seance--mark-seen)
-        (add-hook 'server-visit-hook #'seance--note-prompt-source)
-        (add-hook 'server-switch-hook #'seance--prompt-opened)
-        (add-hook 'server-done-hook #'seance--prompt-done)
-        (advice-add 'ghostel--on-user-input :after #'seance--note-input))
+        (advice-add 'ghostel--on-user-input :after #'seance--note-input)
+        (setq seance--lighter (seance--mode-line)))
     (advice-remove 'ghostel--on-user-input #'seance--note-input)
     (seance--stop-refresh-timer)
-    (remove-hook 'ghostel-pre-spawn-hook #'seance--tag-terminal)
-    (remove-hook 'kill-buffer-hook #'seance--forget-current-buffer)
-    (remove-hook 'window-selection-change-functions #'seance--mark-seen)
-    (remove-hook 'window-buffer-change-functions #'seance--mark-seen)
-    (remove-hook 'server-visit-hook #'seance--note-prompt-source)
-    (remove-hook 'server-switch-hook #'seance--prompt-opened)
-    (remove-hook 'server-done-hook #'seance--prompt-done)))
+    (setq seance--lighter "")))
 
 (provide 'seance)
 ;;; seance.el ends here
