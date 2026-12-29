@@ -966,6 +966,7 @@ Return the output of each run and the forms passed to emacsclient."
       (seance-test-report "1" 'hook_event_name "UserPromptSubmit")
       (seance-test-with-fake-ghostel calls
         (cl-letf (((symbol-function 'seance--read-agent) (lambda () "pi"))
+                  ((symbol-function 'read-string) (lambda (&rest _) ""))
                   ((symbol-function 'project-current) (lambda (&rest _) nil))
                   ((symbol-function 'project-prompt-project-dir)
                    (lambda () default-directory)))
@@ -1006,6 +1007,7 @@ Return the output of each run and the forms passed to emacsclient."
 (ert-deftest seance-test-launch-reads-name-with-two-prefixes ()
   (let ((seance-agent-commands '(("pi" "pi")))
         (seance-load-integrations nil)
+        (seance-launch-ask-name nil)
         chose-project)
     (seance-test-with-fake-ghostel _calls
       (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "pi"))

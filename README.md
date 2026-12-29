@@ -18,8 +18,9 @@ Emacs through hooks and `emacsclient`. There's nothing else to run.
   Press `q` in the board to close it and stay in the window below, or
   run `seance-control` again to get your windows back.
 - `seance-launch` starts an agent in a new ghostel buffer at the project
-  root, named `*claude: PROJECT*`. `C-u` asks for a project. `C-u C-u`
-  also asks for a name, giving `*claude: PROJECT (NAME)*`.
+  root, asking for an optional name to give `*claude: PROJECT (NAME)*`
+  or `*claude: PROJECT*`. `C-u` asks for a project. With
+  `seance-launch-ask-name` set to nil, `C-u C-u` asks for a name.
 - `seance-next` jumps to the agent that has waited longest. Blocked
   agents come before finished ones.
 - `seance-switch-to-agent` picks an agent with `completing-read`, most
@@ -156,7 +157,7 @@ command of your own, pass it as above instead.
 - `seance-agent-commands`: agents `seance-launch` offers, as
   `(NAME PROGRAM ARGS...)`. Default `claude`, `codex`, `pi` and `agy`.
   Run without a shell, so the program must be on `exec-path`.
-- `seance-launch-ask-name`: always ask for a name. Default nil.
+- `seance-launch-ask-name`: always ask for a name. Default t.
 - `seance-load-integrations`: pass the plugin and extension flags when
   launching. Default t.
 - `seance-claude-statusline`: wrap Claude Code's status line when

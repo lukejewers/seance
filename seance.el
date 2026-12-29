@@ -95,7 +95,7 @@ runs the status line command from your Claude settings, if any, so the
 status line looks the same as before."
   :type 'boolean)
 
-(defcustom seance-launch-ask-name nil
+(defcustom seance-launch-ask-name t
   "Whether `seance-launch' always asks for a name for the new agent.
 The name goes in the buffer name, as \"*pi: project (NAME)*\", to tell
 agents in the same project apart.  An empty answer leaves it out.  When
